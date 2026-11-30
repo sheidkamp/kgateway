@@ -626,7 +626,7 @@ func noBootstrapApplied() reports.DeployerConditions {
 func (r *gatewayReconciler) reportBootstrapOverlayError(req types.NamespacedName, gw *gwv1.Gateway, overlayErr *internaldeployer.BootstrapOverlayError) error {
 	// Log the whole error. The condition message includes only the start of the
 	// error, so the sentences added after it are not cut.
-	logger.Info("not deploying Gateway: its bootstrap overlay was not applied", "ref", req, "reason", overlayErr.Reason, "retry", overlayErr.Retry, "error", overlayErr)
+	logger.Info("not deploying Gateway", "until", overlayErr.UntilApplied(), "ref", req, "reason", overlayErr.Reason, "retry", overlayErr.Retry, "error", overlayErr)
 	overlayMsg := truncateText(overlayErr.Error(), maxOverlayErrorLength)
 	cond := metav1.Condition{
 		Type:               conditions.KgatewayConditionBootstrapApplied,
@@ -657,7 +657,7 @@ func (r *gatewayReconciler) reportBootstrapOverlayError(req types.NamespacedName
 	paramsErr := overlayErr.ObjectsErr
 	hasProxy := overlayErr.ConfigMapName == "" || r.configMapClient.Get(overlayErr.ConfigMapName, gw.Namespace) != nil
 	if !hasProxy {
-		paramsErr = errors.New("No proxy is deployed until the bootstrap overlay applies: " + overlayMsg)
+		paramsErr = errors.New("No proxy is deployed until " + overlayErr.UntilApplied() + ": " + overlayMsg)
 	}
 
 	// The existing proxy also keeps running its current image. When the objects
