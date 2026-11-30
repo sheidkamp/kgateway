@@ -55,6 +55,8 @@ type bootstrapTestCase struct {
 	managedPaths apisettings.BootstrapOverlayManagedPathsMode
 	// override builds the override HelmValuesGenerator from kgateway's own; nil for none.
 	override func(kgatewayValues deployer.HelmValuesGenerator) deployer.HelmValuesGenerator
+	// curated replaces the curated field registry; nil keeps kgateway's.
+	curated []curatedField
 }
 
 // render renders the Gateway's objects through the full deployer, including post-processing.
@@ -94,6 +96,9 @@ func (tc bootstrapTestCase) render(t *testing.T) ([]client.Object, *deployer.Pos
 	inputs.BootstrapValidator = tc.validator
 	inputs.BootstrapOverlayManagedPaths = tc.managedPaths
 	gwp := NewGatewayParameters(fakeClient, inputs)
+	if tc.curated != nil {
+		gwp.curatedFields = tc.curated
+	}
 	if tc.override != nil {
 		gwp.WithHelmValuesGeneratorOverride(tc.override(gwp.kgwParameters))
 	}
@@ -330,16 +335,26 @@ func (o *postProcessingOverride) PostProcessObjects(_ context.Context, _ client.
 }
 
 // overlayProvidingOverride is a postProcessingOverride that also chooses the bootstrap
-// overlays, and records the GatewayParameters overlays it is given.
+// overlays and the curated parameters, and records the GatewayParameters overlays it is
+// given.
 type overlayProvidingOverride struct {
 	postProcessingOverride
 	overlays              func(fromGatewayParameters []bootstrapoverlay.Overlay) ([]bootstrapoverlay.Overlay, error)
 	fromGatewayParameters []bootstrapoverlay.Overlay
+	// curated returns the curated parameters; nil for none.
+	curated func() (*CuratedParameters, error)
 }
 
 func (o *overlayProvidingOverride) BootstrapOverlays(_ context.Context, _ *gwv1.Gateway, fromGatewayParameters []bootstrapoverlay.Overlay) ([]bootstrapoverlay.Overlay, error) {
 	o.fromGatewayParameters = fromGatewayParameters
 	return o.overlays(fromGatewayParameters)
+}
+
+func (o *overlayProvidingOverride) CuratedParameters(context.Context, *gwv1.Gateway) (*CuratedParameters, error) {
+	if o.curated == nil {
+		return nil, nil
+	}
+	return o.curated()
 }
 
 // runtimeLayerNames returns the names of the bootstrap's runtime layers, in order.
@@ -676,7 +691,7 @@ func TestBootstrapOverlaysValidation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		v := &fakeBootstrapValidator{err: context.Canceled}
-		_, err = ApplyBootstrapOverlays(ctx, objs, []bootstrapoverlay.Overlay{testOverlay(t, `{stats_flush_interval: 10s}`)}, BootstrapOverlayConfig{Validator: v})
+		_, err = ApplyBootstrapOverlays(ctx, objs, []bootstrapoverlay.Overlay{testOverlay(t, `{stats_flush_interval: 10s}`)}, nil, BootstrapOverlayConfig{Validator: v})
 
 		// The error is the context's, not a report on the overlays.
 		require.ErrorIs(t, err, context.Canceled)
@@ -686,7 +701,7 @@ func TestBootstrapOverlaysValidation(t *testing.T) {
 
 	t.Run("a controller failure", func(t *testing.T) {
 		// Apply overlays to rendered objects that have no bootstrap ConfigMap.
-		_, err := ApplyBootstrapOverlays(t.Context(), nil, []bootstrapoverlay.Overlay{testOverlay(t, `{stats_flush_interval: 10s}`)}, BootstrapOverlayConfig{})
+		_, err := ApplyBootstrapOverlays(t.Context(), nil, []bootstrapoverlay.Overlay{testOverlay(t, `{stats_flush_interval: 10s}`)}, nil, BootstrapOverlayConfig{})
 
 		// The failure is reported as the controller's, without a retry or a ConfigMap name.
 		var overlayErr *BootstrapOverlayError
@@ -1073,7 +1088,7 @@ func TestWriteBootstrapRevision(t *testing.T) {
 		objs, _, err := bootstrapTestCase{gatewayParams: gatewayParams()}.render(t)
 		require.NoError(t, err)
 		objs = withoutRevisions(objs)
-		outcome, err := ApplyBootstrapOverlays(t.Context(), objs, []bootstrapoverlay.Overlay{testOverlay(t, overlay)}, BootstrapOverlayConfig{})
+		outcome, err := ApplyBootstrapOverlays(t.Context(), objs, []bootstrapoverlay.Overlay{testOverlay(t, overlay)}, nil, BootstrapOverlayConfig{})
 		require.NoError(t, err)
 		return objs, outcome
 	}
@@ -1274,7 +1289,7 @@ func TestKeepBootstrapRevisions(t *testing.T) {
 		objs, _, err := bootstrapTestCase{gatewayParams: gatewayParams()}.render(t)
 		require.NoError(t, err)
 		objs = withoutRevisions(objs)
-		outcome, err := ApplyBootstrapOverlays(t.Context(), objs, []bootstrapoverlay.Overlay{testOverlay(t, `{stats_flush_interval: 10s}`)}, BootstrapOverlayConfig{})
+		outcome, err := ApplyBootstrapOverlays(t.Context(), objs, []bootstrapoverlay.Overlay{testOverlay(t, `{stats_flush_interval: 10s}`)}, nil, BootstrapOverlayConfig{})
 		require.NoError(t, err)
 		require.NoError(t, KeepBootstrapRevisions(objs, outcome, revs))
 

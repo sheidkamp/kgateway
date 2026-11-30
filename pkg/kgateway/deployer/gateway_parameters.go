@@ -24,6 +24,7 @@ import (
 	"github.com/kgateway-dev/kgateway/v2/pkg/apiclient"
 	"github.com/kgateway-dev/kgateway/v2/pkg/deployer"
 	"github.com/kgateway-dev/kgateway/v2/pkg/deployer/strategicpatch"
+	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/bootstrapoverlay"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/helm"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/wellknown"
 	"github.com/kgateway-dev/kgateway/v2/pkg/krtcollections"
@@ -48,7 +49,8 @@ var (
 
 func NewGatewayParameters(cli apiclient.Client, inputs *deployer.Inputs) *GatewayParameters {
 	gp := &GatewayParameters{
-		inputs: inputs,
+		inputs:        inputs,
+		curatedFields: curatedFieldRegistry,
 	}
 
 	gp.kgwParameters = newkgatewayParameters(cli, inputs)
@@ -60,6 +62,8 @@ type GatewayParameters struct {
 	inputs                      *deployer.Inputs
 	helmValuesGeneratorOverride deployer.HelmValuesGenerator
 	kgwParameters               *kgatewayParameters
+	// curatedFields is the curated field registry. Tests replace it.
+	curatedFields []curatedField
 }
 
 type kgatewayParameters struct {
@@ -126,18 +130,26 @@ func (gp *GatewayParameters) PostProcessObjects(ctx context.Context, obj client.
 	return objs, err
 }
 
-// PostProcessObjectsWithReport implements deployer.ReportingObjectPostProcessor.
-// It merges the GatewayParameters bootstrap overlays into the rendered bootstrap, then
-// applies the GatewayParameters object overlays to the rendered objects. Each is
-// applied in order, GatewayClass first and Gateway on top. The report carries the
-// kgateway.dev/BootstrapApplied condition when there are bootstrap overlays.
+// PostProcessObjectsWithReport implements deployer.ReportingObjectPostProcessor:
+//   - It merges the curated fields the GatewayParameters set into the rendered
+//     bootstrap, then the GatewayParameters bootstrap overlays.
+//   - It applies the GatewayParameters object overlays to the rendered objects.
 //
-// An override HelmValuesGenerator that implements deployer.ObjectPostProcessor
-// replaces the object overlays. When it also implements BootstrapOverlayProvider, it
-// chooses the bootstrap overlays and its post-processor runs after the merge;
-// otherwise its post-processor replaces the bootstrap overlays and the object overlays, and
-// there is no report. Either way, every Gateway's bootstrap is then written as its
-// own revision (see WriteGeneratedBootstrapRevision).
+// Each overlay is applied in order, GatewayClass first and Gateway on top. The report
+// includes the kgateway.dev/BootstrapApplied condition when there are bootstrap
+// overlays or curated fields.
+//
+// An override HelmValuesGenerator changes these steps:
+//   - When it implements BootstrapOverlayProvider, it chooses the bootstrap overlays and
+//     the curated parameters. Without it, the override gets no curated fields.
+//   - When it implements deployer.ObjectPostProcessor and BootstrapOverlayProvider, its
+//     post-processor replaces the object overlays and runs after the merge.
+//   - When it implements deployer.ObjectPostProcessor alone, its post-processor replaces
+//     the bootstrap overlays, the curated fields and the object overlays, and there is
+//     no report.
+//
+// Either way, every Gateway's bootstrap is then written as its own revision (see
+// WriteGeneratedBootstrapRevision).
 func (gp *GatewayParameters) PostProcessObjectsWithReport(ctx context.Context, obj client.Object, rendered []client.Object) ([]client.Object, *deployer.PostProcessReport, error) {
 	// Find which steps the override takes over.
 	overridePostProcessor, hasOverridePostProcessor := gp.helmValuesGeneratorOverride.(deployer.ObjectPostProcessor)
@@ -146,8 +158,8 @@ func (gp *GatewayParameters) PostProcessObjectsWithReport(ctx context.Context, o
 	// An override that post-processes without choosing bootstrap overlays handles the
 	// objects itself, as it does for any object that is not a Gateway. Its Gateways
 	// still get bootstrap revisions, written after it so the mount check sees the
-	// volumes it sets. It applies no bootstrap overlays, so the report removes a
-	// kgateway.dev/BootstrapApplied condition an earlier controller left.
+	// volumes it sets. It applies no bootstrap overlays or curated fields, so the report
+	// removes a kgateway.dev/BootstrapApplied condition an earlier controller left.
 	gw, isGateway := obj.(*gwv1.Gateway)
 	if hasOverridePostProcessor && (!hasOverlayProvider || !isGateway) {
 		objs, err := overridePostProcessor.PostProcessObjects(ctx, obj, rendered)
@@ -184,6 +196,12 @@ func (gp *GatewayParameters) PostProcessObjectsWithReport(ctx context.Context, o
 		}
 	}
 
+	// Collect the curated fields.
+	curated, err := gp.curatedFieldsFor(ctx, gw, resolved, overlayProvider)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// Post-process the objects with the override's post-processor when it has one,
 	// otherwise the object overlays.
 	postProcess := func(objs []client.Object) ([]client.Object, error) {
@@ -193,12 +211,13 @@ func (gp *GatewayParameters) PostProcessObjectsWithReport(ctx context.Context, o
 		return resolved.applyObjectOverlays(objs)
 	}
 
-	// Merge the bootstrap overlays first, so the object post-processing can still change any object.
+	// Merge the curated fields and the bootstrap overlays first, so the object
+	// post-processing can still change any object.
 	var outcome *BootstrapOverlayOutcome
 	running := gp.runningBootstraps(gwNN)
-	if len(overlays) > 0 {
+	if len(overlays) > 0 || len(curated) > 0 {
 		var err error
-		outcome, err = ApplyBootstrapOverlays(ctx, rendered, overlays, BootstrapOverlayConfig{
+		outcome, err = ApplyBootstrapOverlays(ctx, rendered, overlays, curated, BootstrapOverlayConfig{
 			ManagedPaths: gp.inputs.BootstrapOverlayManagedPaths,
 			Validator:    gp.inputs.BootstrapValidator,
 		})
@@ -233,7 +252,7 @@ func (gp *GatewayParameters) PostProcessObjectsWithReport(ctx context.Context, o
 	}
 
 	// Post-process the objects.
-	rendered, err := postProcess(rendered)
+	rendered, err = postProcess(rendered)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -261,6 +280,54 @@ func (gp *GatewayParameters) PostProcessObjectsWithReport(ctx context.Context, o
 	report.Conditions = append(report.Conditions, cond)
 	report.Events = append(report.Events, bootstrapOverlayEvents(cond, outcome)...)
 	return rendered, report, nil
+}
+
+// curatedFieldsFor returns the curated fields to merge into gw's bootstrap:
+//   - When overlayProvider is not nil, they are built from the parameters it chooses.
+//     overlayProvider is the override when it implements BootstrapOverlayProvider.
+//   - Without an override, they are built from the GatewayParameters that gw's
+//     GatewayClass and gw reference.
+//   - Any other override gets none.
+func (gp *GatewayParameters) curatedFieldsFor(
+	ctx context.Context,
+	gw *gwv1.Gateway,
+	resolved *resolvedKgatewayParameters,
+	overlayProvider BootstrapOverlayProvider,
+) ([]bootstrapoverlay.CuratedField, error) {
+	gwNN := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
+	switch {
+	case overlayProvider != nil:
+		// Build the fields from the parameters the override chooses.
+		params, err := overlayProvider.CuratedParameters(ctx, gw)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get the curated parameters for Gateway %s: %w", gwNN, err)
+		}
+		if params == nil {
+			return nil, nil
+		}
+		curated, err := curatedFields(gp.curatedFields, params.Sources, func() (*kgateway.KubernetesProxyConfig, error) {
+			return params.Merged, nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve the curated parameters for Gateway %s: %w", gwNN, err)
+		}
+		return curated, nil
+
+	case gp.helmValuesGeneratorOverride == nil && gp.kgwParameters != nil:
+		// Build the fields from the merged GatewayParameters the Helm values come from.
+		curated, err := curatedFields(gp.curatedFields, resolved.curatedParametersSources(), func() (*kgateway.KubernetesProxyConfig, error) {
+			merged, err := gp.kgwParameters.getGatewayParametersForGateway(gw)
+			if err != nil {
+				return nil, err
+			}
+			return merged.Spec.Kube, nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve the GatewayParameters for Gateway %s: %w", gwNN, err)
+		}
+		return curated, nil
+	}
+	return nil, nil
 }
 
 // withRenderedProxy records on a *BootstrapOverlayError or *BootstrapConfigMapTooLargeError

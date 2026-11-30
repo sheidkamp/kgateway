@@ -385,7 +385,7 @@ func (r *gatewayReconciler) Reconcile(req types.NamespacedName) (rErr error) {
 		if overlayErr, ok := errors.AsType[*internaldeployer.BootstrapOverlayError](err); ok {
 			// Log the whole error, and report its start: the conditions keep room for
 			// what is added after it.
-			logger.Info("not deploying Gateway: its bootstrap overlay was not applied", "ref", req, "reason", overlayErr.Reason, "retry", overlayErr.Retry, "error", overlayErr)
+			logger.Info("not deploying Gateway", "until", overlayErr.UntilApplied(), "ref", req, "reason", overlayErr.Reason, "retry", overlayErr.Retry, "error", overlayErr)
 			overlayMsg := truncateText(overlayErr.Error(), maxOverlayErrorLength)
 			cond := metav1.Condition{
 				Type:               conditions.KgatewayConditionBootstrapApplied,
@@ -414,7 +414,7 @@ func (r *gatewayReconciler) Reconcile(req types.NamespacedName) (rErr error) {
 			case overlayErr.ConfigMapName == "":
 			case r.configMapClient.Get(overlayErr.ConfigMapName, gw.Namespace) == nil:
 				hasProxy = false
-				r.paramsStatus.Set(req, gw.Generation, errors.New("No proxy is deployed until the bootstrap overlay applies: "+overlayMsg))
+				r.paramsStatus.Set(req, gw.Generation, errors.New("No proxy is deployed until "+overlayErr.UntilApplied()+": "+overlayMsg))
 			default:
 				r.paramsStatus.Set(req, gw.Generation, overlayErr.ObjectsErr)
 			}
