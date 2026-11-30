@@ -58,8 +58,10 @@ const (
 
 // BootstrapOverlayProvider is an optional interface for a HelmValuesGenerator set with
 // GatewayParameters.WithHelmValuesGeneratorOverride. It chooses the bootstrap overlays
-// for a Gateway. The controller then applies them the same way as without an override:
-//   - It merges them into the rendered bootstrap and validates the result.
+// for a Gateway, and the parameters its curated fields are built from. The controller
+// then applies them the same way as without an override:
+//   - It merges the curated fields and the overlays into the rendered bootstrap and
+//     validates the result.
 //   - It removes the ports the merged bootstrap listens on from the Service.
 //   - It writes the xDS validation inputs.
 //   - It reports the kgateway.dev/BootstrapApplied condition, events and metric.
@@ -68,9 +70,9 @@ const (
 // before its PostProcessObjects, so the post-processor sees the merged bootstrap.
 //
 // When the override implements deployer.ObjectPostProcessor but not this interface,
-// no bootstrap overlays are applied and no condition is reported. Its post-processor
-// runs in place of the object overlays. The controller still writes the Gateway's
-// bootstrap as its own revision after the post-processor runs.
+// no bootstrap overlays or curated fields are applied and no condition is reported.
+// Its post-processor runs in place of the object overlays. The controller still writes
+// the Gateway's bootstrap as its own revision after the post-processor runs.
 type BootstrapOverlayProvider interface {
 	// BootstrapOverlays returns the overlays to merge into gw's bootstrap, in order.
 	// When two overlays set the same field, the later one wins.
@@ -78,11 +80,17 @@ type BootstrapOverlayProvider interface {
 	// GatewayClass and gw reference, GatewayClass first. An overlay from another kind
 	// of resource sets Source.Kind, so status messages and events name that resource.
 	BootstrapOverlays(ctx context.Context, gw *gwv1.Gateway, fromGatewayParameters []bootstrapoverlay.Overlay) ([]bootstrapoverlay.Overlay, error)
+
+	// CuratedParameters returns the parameters gw's curated fields are built from, or
+	// nil for none. A source from another kind of resource sets Source.Kind, so status
+	// messages and events name that resource.
+	CuratedParameters(ctx context.Context, gw *gwv1.Gateway) (*CuratedParameters, error)
 }
 
-// BootstrapOverlayError reports bootstrap overlays that were not applied. None of the
-// Gateway's objects are deployed. Unless Retry is set, retrying cannot succeed until
-// the overlays, the controller's Deployment or its settings change.
+// BootstrapOverlayError reports bootstrap overlays and curated GatewayParameters fields
+// that were not applied. None of the Gateway's objects are deployed. Unless Retry is
+// set, retrying cannot succeed until the overlays, the fields, the controller's
+// Deployment or its settings change.
 type BootstrapOverlayError struct {
 	// Reason is the kgateway.dev/BootstrapApplied reason to report.
 	Reason string
@@ -114,30 +122,54 @@ type BootstrapOverlayError struct {
 	// bootstrap overlays.
 	ObjectsErr error
 	Err        error
+
+	// inputs names the overlays and curated fields that were not applied.
+	inputs bootstrapInputs
 }
 
 // MountNote returns a status sentence saying that the proxy does not read the
-// generated bootstrap, and how to deploy the Gateway's other changes. It returns ""
-// when MountProblem is empty.
+// generated bootstrap, so the overlays and curated fields have no effect, and how to
+// deploy the Gateway's other changes. It returns "" when MountProblem is empty.
 func (e *BootstrapOverlayError) MountNote() string {
 	if e.MountProblem == "" {
 		return ""
 	}
-	return fmt.Sprintf("The proxy does not read the generated bootstrap (%s), so the overlay has no effect on it; remove the overlay, or fix it before removing that change, to deploy the Gateway's other changes.", e.MountProblem)
+
+	// Name the settings in full, because the error before this sentence names a field,
+	// not the settings. Name the overlays short, because the error names them.
+	in := e.inputs
+	named := in.again()
+	if !in.overlaysOnly() {
+		named = in.String()
+	}
+	return fmt.Sprintf("The proxy does not read the generated bootstrap (%s), so %s %s no effect on it; remove %s, or fix %s before removing that change, to deploy the Gateway's other changes.",
+		e.MountProblem, named, in.verb("has", "have"), in.again(), in.verb("it", "them"))
+}
+
+// UntilApplied returns a clause that names what has to apply before the Gateway's
+// objects are deployed, such as "the bootstrap overlay applies".
+func (e *BootstrapOverlayError) UntilApplied() string {
+	return e.inputs.String() + " " + e.inputs.verb("applies", "apply")
 }
 
 // Events returns the Warning events that report the failure.
 func (e *BootstrapOverlayError) Events() []deployer.ReportEvent {
+	// Say what was not applied.
+	notApplied := "Applied no bootstrap overlay"
+	if !e.inputs.overlaysOnly() {
+		notApplied = "Did not apply " + e.inputs.String()
+	}
+
 	// Report each denied path in its own event.
 	if e.Reason == conditions.KgatewayReasonBootstrapPathsDenied {
 		out := make([]deployer.ReportEvent, 0, len(e.ManagedPaths))
 		for _, p := range e.ManagedPaths {
 			out = append(out, bootstrapOverlayEvent(e.Reason,
-				fmt.Sprintf("Applied no bootstrap overlay: an overlay sets %s, which kgateway manages, and KGW_BOOTSTRAP_OVERLAY_MANAGED_PATHS is REJECT.", p)))
+				fmt.Sprintf("%s: an overlay sets %s, which kgateway manages, and KGW_BOOTSTRAP_OVERLAY_MANAGED_PATHS is REJECT.", notApplied, p)))
 		}
 		return out
 	}
-	return []deployer.ReportEvent{bootstrapOverlayEvent(e.Reason, "Applied no bootstrap overlay: "+e.Error())}
+	return []deployer.ReportEvent{bootstrapOverlayEvent(e.Reason, notApplied+": "+e.Error())}
 }
 
 // pathsKnown reports whether ManagedPaths lists the paths the overlays set.
@@ -153,7 +185,8 @@ func (e *BootstrapOverlayError) Unwrap() error {
 	return e.Err
 }
 
-// BootstrapOverlayOutcome describes bootstrap overlays that were applied.
+// BootstrapOverlayOutcome describes bootstrap overlays and curated GatewayParameters
+// fields that were applied.
 type BootstrapOverlayOutcome struct {
 	ConfigMapName    string
 	ManagedPathsMode apisettings.BootstrapOverlayManagedPathsMode
@@ -174,6 +207,14 @@ type BootstrapOverlayOutcome struct {
 	// validationInputs is the content of the ConfigMap's validation key and the value
 	// of the pod template's validation annotation.
 	validationInputs string
+	// inputs names the overlays and curated fields that were applied.
+	inputs bootstrapInputs
+}
+
+// err returns a *BootstrapOverlayError with reason and err, for the outcome's ConfigMap
+// and inputs.
+func (o *BootstrapOverlayOutcome) err(reason string, err error) *BootstrapOverlayError {
+	return &BootstrapOverlayError{Reason: reason, ConfigMapName: o.ConfigMapName, Err: err, inputs: o.inputs}
 }
 
 // BootstrapOverlayConfig holds the settings ApplyBootstrapOverlays uses.
@@ -185,29 +226,34 @@ type BootstrapOverlayConfig struct {
 	Validator validator.BootstrapValidator
 }
 
-// ApplyBootstrapOverlays merges overlays, in order, into the bootstrap in the rendered
-// bootstrap ConfigMap. It validates the result with Envoy. It sets the Deployment's
-// checksum annotation to the merged bootstrap's checksum, so the pods roll.
+// ApplyBootstrapOverlays updates the bootstrap in the rendered bootstrap ConfigMap:
+//   - It merges the curated fields, then the overlays, each in order.
+//   - It validates the result with Envoy.
+//   - It sets the Deployment's checksum annotation to the merged bootstrap's checksum,
+//     so the pods roll.
 //
 // Call it before applying the object overlays, so they can still change any object.
 // Call WriteBootstrapRevision and ReserveServicePorts after the object overlays.
 //
 // When ctx ends, it returns an error that wraps ctx.Err(). Otherwise, when the
-// overlays are not applied, it returns a *BootstrapOverlayError.
+// overlays and curated fields are not applied, it returns a *BootstrapOverlayError.
 func ApplyBootstrapOverlays(
 	ctx context.Context,
 	rendered []client.Object,
 	overlays []bootstrapoverlay.Overlay,
+	curated []bootstrapoverlay.CuratedField,
 	cfg BootstrapOverlayConfig,
 ) (*BootstrapOverlayOutcome, error) {
-	// controllerErr reports a failure in the controller. No change to the overlays
-	// fixes it.
+	// controllerErr reports a failure in the controller. No change to the overlays or
+	// the fields fixes it.
+	inputs := newBootstrapInputs(overlays, curated)
 	cmName := ""
 	controllerErr := func(err error) error {
 		return &BootstrapOverlayError{
 			Reason:        conditions.KgatewayReasonBootstrapValidationFailed,
 			ConfigMapName: cmName,
-			Err:           fmt.Errorf("the controller failed to apply the bootstrap overlay; this is a kgateway defect, not a problem with the overlay: %w", err),
+			Err:           inputs.controllerDefect(err),
+			inputs:        inputs,
 		}
 	}
 
@@ -221,17 +267,26 @@ func ApplyBootstrapOverlays(
 	if err != nil {
 		return nil, controllerErr(fmt.Errorf("failed to parse the generated bootstrap: %w", err))
 	}
-	// invalid reports overlays that are not valid. The managed paths they set are
-	// unknown.
+	// invalid reports overlays or curated fields that are not valid. The managed paths
+	// the overlays set are unknown.
 	invalid := func(err error) *BootstrapOverlayError {
-		return &BootstrapOverlayError{Reason: conditions.KgatewayReasonBootstrapValidationFailed, ConfigMapName: cm.Name, Err: err}
+		return &BootstrapOverlayError{Reason: conditions.KgatewayReasonBootstrapValidationFailed, ConfigMapName: cm.Name, Err: err, inputs: inputs}
 	}
 	// rejected reports merged overlays that set the managed paths in paths.
 	rejected := func(reason string, paths []bootstrapoverlay.ManagedPath, err error) *BootstrapOverlayError {
-		return &BootstrapOverlayError{Reason: reason, ConfigMapName: cm.Name, ManagedPaths: paths, managedPathsKnown: true, Err: err}
+		return &BootstrapOverlayError{Reason: reason, ConfigMapName: cm.Name, ManagedPaths: paths, managedPathsKnown: true, Err: err, inputs: inputs}
 	}
 
-	// Merge the overlays into it.
+	// Merge the curated fields into it.
+	base, err = bootstrapoverlay.ApplyCurated(base, curated)
+	if _, ok := errors.AsType[*bootstrapoverlay.InvalidCuratedFieldError](err); ok {
+		return nil, invalid(err)
+	}
+	if err != nil {
+		return nil, controllerErr(err)
+	}
+
+	// Merge the overlays into the result.
 	mode := cmp.Or(cfg.ManagedPaths, apisettings.BootstrapOverlayManagedPathsWarn)
 	res, err := bootstrapoverlay.Apply(base, overlays, mode)
 	if _, ok := errors.AsType[*bootstrapoverlay.InvalidOverlayError](err); ok {
@@ -292,7 +347,7 @@ func ApplyBootstrapOverlays(
 	//   - the runtime values from the static layers
 	//   - the ports the bootstrap listens on, where Gateway listeners are rejected
 	bootstrapPorts := bootstrapoverlay.ListenerPorts(res.Bootstrap)
-	inputs, err := bootstrapoverlay.EncodeValidationInputs(runtime, bootstrapPorts)
+	validationInputs, err := bootstrapoverlay.EncodeValidationInputs(runtime, bootstrapPorts)
 	if err != nil {
 		return nil, controllerErr(fmt.Errorf("failed to encode the bootstrap validation inputs: %w", err))
 	}
@@ -304,7 +359,8 @@ func ApplyBootstrapOverlays(
 		BootstrapPorts:   bootstrapPorts,
 		checksum:         checksum,
 		bootstrap:        string(merged),
-		validationInputs: inputs,
+		validationInputs: validationInputs,
+		inputs:           inputs,
 	}, nil
 }
 
@@ -328,13 +384,9 @@ func ReserveServicePorts(objs []client.Object, outcome *BootstrapOverlayOutcome,
 	// When the bootstrap uses every Service port, name the ports so the overlay can be
 	// fixed. The proxy keeps running its current bootstrap.
 	if errors.Is(err, ErrNoValidPorts) {
-		return &BootstrapOverlayError{
-			Reason:        conditions.KgatewayReasonBootstrapValidationFailed,
-			ConfigMapName: outcome.ConfigMapName,
-			Err: fmt.Errorf(
-				"the merged bootstrap listens on every Gateway listener port (%s), which would leave the Gateway's Service with no ports; move the bootstrap's static listener or add a Gateway listener on another port",
-				joinPorts(colliding)),
-		}
+		return outcome.err(conditions.KgatewayReasonBootstrapValidationFailed, fmt.Errorf(
+			"the merged bootstrap listens on every Gateway listener port (%s), which would leave the Gateway's Service with no ports; move the bootstrap's static listener or add a Gateway listener on another port",
+			joinPorts(colliding)))
 	}
 	if err != nil {
 		return err
@@ -449,10 +501,10 @@ func WriteBootstrapRevision(objs []client.Object, outcome *BootstrapOverlayOutco
 	// Write the validation inputs.
 	cm := findBootstrapConfigMap(objs)
 	if cm == nil {
-		return &BootstrapOverlayError{
-			Reason: conditions.KgatewayReasonBootstrapValidationFailed,
-			Err:    errors.New("the controller failed to apply the bootstrap overlay; this is a kgateway defect, not a problem with the overlay: no bootstrap ConfigMap was rendered"),
-		}
+		noConfigMap := outcome.err(conditions.KgatewayReasonBootstrapValidationFailed,
+			outcome.inputs.controllerDefect(errors.New("no bootstrap ConfigMap was rendered")))
+		noConfigMap.ConfigMapName = ""
+		return noConfigMap
 	}
 	cm.Data[bootstrapoverlay.ValidationKey] = outcome.validationInputs
 	setPodTemplateAnnotation(objs, bootstrapoverlay.ValidationAnnotation, outcome.validationInputs)
@@ -462,7 +514,7 @@ func WriteBootstrapRevision(objs []client.Object, outcome *BootstrapOverlayOutco
 	setPodTemplateAnnotation(objs, bootstrapChecksumAnnotation, outcome.checksum)
 
 	// Write this revision and the earlier ones in use.
-	return outcome.wrapTooLarge(writeBootstrapRevisions(objs, cm, outcome.checksum, outcome.bootstrap, revs, true))
+	return outcome.wrapTooLarge(writeBootstrapRevisions(objs, cm, outcome.checksum, outcome.bootstrap, revs, outcome.inputs.hasOverlay()))
 }
 
 // WriteGeneratedBootstrapRevision is WriteBootstrapRevision for a Gateway without
@@ -513,7 +565,7 @@ func KeepBootstrapRevisions(objs []client.Object, outcome *BootstrapOverlayOutco
 	if cm == nil {
 		return nil
 	}
-	return outcome.wrapTooLarge(writeBootstrapRevisions(objs, cm, "", cm.Data[bootstrapConfigKey], revs, outcome != nil))
+	return outcome.wrapTooLarge(writeBootstrapRevisions(objs, cm, "", cm.Data[bootstrapConfigKey], revs, outcome != nil && outcome.inputs.hasOverlay()))
 }
 
 // writeBootstrapRevisions writes bootstrap under the revision key for checksum and
@@ -524,8 +576,9 @@ func KeepBootstrapRevisions(objs []client.Object, outcome *BootstrapOverlayOutco
 //
 // Last, it checks the API server's size limit. A revision in use is never dropped to
 // make room, because a pod that reads it would wait for it when its container
-// restarts. hasOverlays says whether the Gateway has bootstrap overlays. It changes
-// only the error message.
+// restarts. hasOverlays says whether the Gateway has bootstrap overlays, so the error
+// can say to make them smaller. Curated fields add only a few lines, so the error does
+// not mention them.
 func writeBootstrapRevisions(objs []client.Object, cm *corev1.ConfigMap, checksum, bootstrap string, revs BootstrapRevisions, hasOverlays bool) error {
 	// Write this revision, and point the proxy at it.
 	if checksum != "" {
@@ -574,21 +627,19 @@ func writeBootstrapRevisions(objs []client.Object, cm *corev1.ConfigMap, checksu
 }
 
 // wrapTooLarge wraps err in a *BootstrapOverlayError when err is a
-// *BootstrapConfigMapTooLargeError and the Gateway has bootstrap overlays (o is not
-// nil). The failure is then reported on the kgateway.dev/BootstrapApplied condition.
-// Otherwise it returns err unchanged.
+// *BootstrapConfigMapTooLargeError and the Gateway has bootstrap overlays or curated
+// fields (o is not nil). The failure is then reported on the
+// kgateway.dev/BootstrapApplied condition. Otherwise it returns err unchanged.
 func (o *BootstrapOverlayOutcome) wrapTooLarge(err error) error {
 	tooLarge, ok := errors.AsType[*BootstrapConfigMapTooLargeError](err)
 	if !ok || o == nil {
 		return err
 	}
-	return &BootstrapOverlayError{
-		Reason:            conditions.KgatewayReasonBootstrapValidationFailed,
-		ConfigMapName:     tooLarge.ConfigMapName,
-		ManagedPaths:      o.ManagedPaths,
-		managedPathsKnown: true,
-		Err:               tooLarge,
-	}
+	wrapped := o.err(conditions.KgatewayReasonBootstrapValidationFailed, tooLarge)
+	wrapped.ConfigMapName = tooLarge.ConfigMapName
+	wrapped.ManagedPaths = o.ManagedPaths
+	wrapped.managedPathsKnown = true
+	return wrapped
 }
 
 // BootstrapMountProblem returns why the proxy container of the Deployment in objs does
@@ -732,39 +783,47 @@ func (r *resolvedKgatewayParameters) bootstrapOverlays() []bootstrapoverlay.Over
 }
 
 // bootstrapAppliedCondition returns the kgateway.dev/BootstrapApplied condition for
-// overlays that were applied. mountProblem is the result of BootstrapMountProblem for
-// the final objects, after the object overlays.
+// overlays and curated fields that were applied. mountProblem is the result of
+// BootstrapMountProblem for the final objects, after the object overlays.
 func bootstrapAppliedCondition(gw *gwv1.Gateway, outcome *BootstrapOverlayOutcome, mountProblem string) metav1.Condition {
 	cond := metav1.Condition{
 		Type:               conditions.KgatewayConditionBootstrapApplied,
 		ObservedGeneration: gw.Generation,
 	}
+	in := outcome.inputs
 
-	// When the proxy does not read the generated ConfigMap, the overlays have no effect.
+	// When the proxy does not read the generated ConfigMap, the overlays and curated
+	// fields have no effect.
 	if mountProblem != "" {
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = conditions.KgatewayReasonBootstrapNotMounted
-		cond.Message = fmt.Sprintf("The bootstrap overlay is not in effect: %s. Routes are validated against Envoy's defaults, not the overlay.", mountProblem)
+		cond.Message = fmt.Sprintf("%s %s not in effect: %s. Routes are validated against Envoy's defaults, not %s.",
+			in.title(), in.verb("is", "are"), mountProblem, in.again())
 		return cond
 	}
 
 	// Report the managed paths the overlays set. Under PRUNE they were dropped.
-	// Otherwise they applied.
+	// Otherwise they applied. ManagedPaths lists only paths the overlays set, so the
+	// text names the overlay.
 	cond.Status = metav1.ConditionTrue
 	cond.Reason = conditions.KgatewayReasonBootstrapApplied
-	msg := []string{"The bootstrap overlay is applied."}
+	msg := []string{fmt.Sprintf("%s %s applied.", in.title(), in.verb("is", "are"))}
+	theOverlay, overlayStarts := "it", "It"
+	if !in.overlaysOnly() {
+		theOverlay, overlayStarts = "the overlay", "The overlay"
+	}
 	switch {
 	case len(outcome.ManagedPaths) == 0:
 	case outcome.ManagedPathsMode == apisettings.BootstrapOverlayManagedPathsPrune:
 		cond.Reason = conditions.KgatewayReasonBootstrapPathsIgnored
 		msg = append(msg, fmt.Sprintf(
-			"These paths were dropped from it because kgateway manages them: %s.",
-			joinManagedPaths(outcome.ManagedPaths)))
+			"These paths were dropped from %s because kgateway manages them: %s.",
+			theOverlay, joinManagedPaths(outcome.ManagedPaths)))
 	default:
 		cond.Reason = conditions.KgatewayReasonBootstrapManagedPathsOverridden
 		msg = append(msg, fmt.Sprintf(
-			"It sets paths kgateway manages, which can disconnect the proxy from the controller or break its probes: %s.",
-			joinManagedPaths(outcome.ManagedPaths)))
+			"%s sets paths kgateway manages, which can disconnect the proxy from the controller or break its probes: %s.",
+			overlayStarts, joinManagedPaths(outcome.ManagedPaths)))
 	}
 
 	// Report each listener port left off the Service.
