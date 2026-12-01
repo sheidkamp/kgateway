@@ -2,10 +2,12 @@ package deployer
 
 import (
 	"errors"
+	"os"
 	"testing"
 
 	envoybootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	envoycaresv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/network/dns_resolver/cares/v3"
+	envoydownstreamconnsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/downstream_connections/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -14,6 +16,7 @@ import (
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/kgateway-dev/kgateway/v2/api/conditions"
+	apisettings "github.com/kgateway-dev/kgateway/v2/api/settings"
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
 	"github.com/kgateway-dev/kgateway/v2/pkg/deployer"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/bootstrapoverlay"
@@ -521,4 +524,167 @@ func TestDnsResolverDefault(t *testing.T) {
 			assert.Empty(t, report.Conditions)
 		})
 	}
+}
+
+// maxDownstreamConnectionsProxyConfig returns a spec.kube that sets
+// bootstrap.maxDownstreamConnections to limit.
+func maxDownstreamConnectionsProxyConfig(limit int64) *kgateway.KubernetesProxyConfig {
+	return &kgateway.KubernetesProxyConfig{EnvoyContainer: &kgateway.EnvoyContainer{Bootstrap: &kgateway.EnvoyBootstrap{
+		MaxDownstreamConnections: new(limit),
+	}}}
+}
+
+// withMaxDownstreamConnections returns gwp with bootstrap.maxDownstreamConnections set to
+// limit, keeping any overlay.
+func withMaxDownstreamConnections(gwp *kgateway.GatewayParameters, limit int64) *kgateway.GatewayParameters {
+	if gwp.Spec.Kube == nil {
+		gwp.Spec.Kube = &kgateway.KubernetesProxyConfig{}
+	}
+	if gwp.Spec.Kube.EnvoyContainer == nil {
+		gwp.Spec.Kube.EnvoyContainer = &kgateway.EnvoyContainer{}
+	}
+	if gwp.Spec.Kube.EnvoyContainer.Bootstrap == nil {
+		gwp.Spec.Kube.EnvoyContainer.Bootstrap = &kgateway.EnvoyBootstrap{}
+	}
+	gwp.Spec.Kube.EnvoyContainer.Bootstrap.MaxDownstreamConnections = new(limit)
+	return gwp
+}
+
+// downstreamConnectionsLimits returns the limit of each downstream connections monitor
+// in bs.
+func downstreamConnectionsLimits(t *testing.T, bs *envoybootstrapv3.Bootstrap) []int64 {
+	t.Helper()
+	var limits []int64
+	for _, m := range bs.GetOverloadManager().GetResourceMonitors() {
+		if m.GetName() != downstreamConnectionsMonitorName {
+			continue
+		}
+		cfg := &envoydownstreamconnsv3.DownstreamConnectionsConfig{}
+		require.NoError(t, m.GetTypedConfig().UnmarshalTo(cfg))
+		limits = append(limits, cfg.GetMaxActiveDownstreamConnections())
+	}
+	return limits
+}
+
+func TestBuildMaxDownstreamConnections(t *testing.T) {
+	// Build the partial for a limit.
+	partial, err := buildMaxDownstreamConnections(maxDownstreamConnectionsProxyConfig(1000), &envoybootstrapv3.Bootstrap{})
+	require.NoError(t, err)
+
+	// It sets only the monitor, with the limit.
+	assert.Equal(t, []int64{1000}, downstreamConnectionsLimits(t, partial))
+	assert.Len(t, partial.GetOverloadManager().GetResourceMonitors(), 1)
+	partial.OverloadManager = nil
+	assert.True(t, proto.Equal(&envoybootstrapv3.Bootstrap{}, partial), "the partial should set only the overload manager")
+
+	// Without a limit, it builds nothing.
+	partial, err = buildMaxDownstreamConnections(&kgateway.KubernetesProxyConfig{}, &envoybootstrapv3.Bootstrap{})
+	require.NoError(t, err)
+	assert.Nil(t, partial)
+}
+
+// The built monitor is what the Helm template rendered for the same limit, saved in
+// testdata before the template block was removed.
+func TestMaxDownstreamConnectionsMatchesTemplate(t *testing.T) {
+	// Parse what the template rendered.
+	raw, err := os.ReadFile("testdata/curated/max-downstream-connections.yaml")
+	require.NoError(t, err)
+	rendered, err := bootstrapoverlay.ParseBootstrap(raw)
+	require.NoError(t, err)
+
+	// Build the partial for the same limit.
+	partial, err := buildMaxDownstreamConnections(maxDownstreamConnectionsProxyConfig(1000000), &envoybootstrapv3.Bootstrap{})
+	require.NoError(t, err)
+
+	// They are equal.
+	assert.True(t, proto.Equal(rendered, partial), "built %v, rendered %v", partial, rendered)
+}
+
+func TestMaxDownstreamConnectionsField(t *testing.T) {
+	tests := []struct {
+		name          string
+		classParams   *kgateway.GatewayParameters
+		gatewayParams *kgateway.GatewayParameters
+		want          []int64
+	}{
+		{
+			name:          "set by the Gateway's GatewayParameters",
+			gatewayParams: withMaxDownstreamConnections(gatewayParams(), 1000),
+			want:          []int64{1000},
+		},
+		{
+			name:        "set by the GatewayClass's GatewayParameters",
+			classParams: withMaxDownstreamConnections(emptyGatewayParameters(), 1000),
+			want:        []int64{1000},
+		},
+		{
+			name:          "set by both: the Gateway's value is used",
+			classParams:   withMaxDownstreamConnections(emptyGatewayParameters(), 1000),
+			gatewayParams: withMaxDownstreamConnections(gatewayParams(), 500),
+			want:          []int64{500},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Render the Gateway with kgateway's curated fields.
+			objs, report, err := bootstrapTestCase{
+				classParams:   tc.classParams,
+				gatewayParams: tc.gatewayParams,
+			}.render(t)
+			require.NoError(t, err)
+
+			// The bootstrap has one monitor, with the limit.
+			_, bs := renderedBootstrap(t, objs)
+			assert.Equal(t, tc.want, downstreamConnectionsLimits(t, bs))
+
+			// The condition says the settings are applied.
+			cond := bootstrapCondition(t, report)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status)
+			assert.Equal(t, conditions.KgatewayReasonBootstrapApplied, cond.Reason)
+			assert.Equal(t, settingsApplied, cond.Message)
+		})
+	}
+}
+
+func TestMaxDownstreamConnectionsUnset(t *testing.T) {
+	// Render a Gateway whose GatewayParameters do not set maxDownstreamConnections.
+	objs, report, err := bootstrapTestCase{gatewayParams: gatewayParams()}.render(t)
+	require.NoError(t, err)
+
+	// The bootstrap has no overload manager, and does not go through the pipeline.
+	_, bs := renderedBootstrap(t, objs)
+	assert.Nil(t, bs.GetOverloadManager())
+	require.NotNil(t, report)
+	assert.Empty(t, report.Conditions)
+}
+
+// TestBootstrapOverlaysGeneratedEntryManaged covers an overlay that replaces the built
+// monitor under WARN. Under PRUNE, the overlay's monitor is dropped and the built one
+// stays.
+func TestMaxDownstreamConnectionsOverlayPruned(t *testing.T) {
+	// Render a Gateway that sets maxDownstreamConnections and an overlay with its own
+	// downstream connections monitor, under PRUNE.
+	gwp := withOverlay(t, gatewayParams(), `
+overload_manager:
+  resource_monitors:
+  - name: envoy.resource_monitors.global_downstream_max_connections
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+      max_active_downstream_connections: 500`)
+	objs, report, err := bootstrapTestCase{
+		gatewayParams: withMaxDownstreamConnections(gwp, 100),
+		managedPaths:  apisettings.BootstrapOverlayManagedPathsPrune,
+	}.render(t)
+	require.NoError(t, err)
+
+	// The built monitor stays.
+	_, bs := renderedBootstrap(t, objs)
+	assert.Equal(t, []int64{100}, downstreamConnectionsLimits(t, bs))
+
+	// The condition names the dropped path.
+	cond := bootstrapCondition(t, report)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, conditions.KgatewayReasonBootstrapPathsIgnored, cond.Reason)
+	assert.Contains(t, cond.Message,
+		"overload_manager.resource_monitors[name=envoy.resource_monitors.global_downstream_max_connections] (GatewayParameters default/gw-params)")
 }

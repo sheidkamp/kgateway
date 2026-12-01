@@ -1,0 +1,9 @@
+# The overload manager the Helm template rendered for maxDownstreamConnections: 1000000,
+# before the controller built it. TestMaxDownstreamConnectionsMatchesTemplate compares the
+# built partial to it.
+overload_manager:
+  resource_monitors:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+        max_active_downstream_connections: 1000000
