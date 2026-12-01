@@ -41,6 +41,7 @@ func TestGeneratedBootstrapParses(t *testing.T) {
 	// Check that the options took effect, so the test covers their `@type`s.
 	require.NotNil(t, bs.GetTypedDnsResolverConfig(), "dnsResolver should render")
 	require.NotEmpty(t, bs.GetOverloadManager().GetResourceMonitors(), "maxDownstreamConnections should be merged")
+	require.NotEmpty(t, readinessListener(t, bs).GetListenerFilters(), "enableReadinessProbeProxyProtocol should be merged")
 	require.Len(t, bs.GetStaticResources().GetListeners(), 2, "stats should render prometheus_listener")
 }
 
@@ -61,18 +62,18 @@ func renderFullBootstrap(t *testing.T) *envoybootstrapv3.Bootstrap {
 
 	// Render the chart with every Helm option.
 	bs := renderBootstrap(t, map[string]any{
-		"logFormat":                         map[string]any{"json": map[string]any{"message": "%LOCAL_REPLY_BODY%"}},
-		"xds":                               map[string]any{"host": "kgateway.kgateway-system.svc", "port": 9977, "tls": map[string]any{"enabled": true, "caCert": "ca"}},
-		"istio":                             map[string]any{"enabled": true},
-		"enableReadinessProbeProxyProtocol": true,
-		"readinessProbe":                    map[string]any{"httpGet": map[string]any{"path": "/envoy-hc", "port": 8082}},
-		"stats":                             map[string]any{"enabled": true, "enableStatsRoute": true, "matcher": map[string]any{"inclusionList": []any{map[string]any{"prefix": "cluster."}}}},
+		"logFormat":      map[string]any{"json": map[string]any{"message": "%LOCAL_REPLY_BODY%"}},
+		"xds":            map[string]any{"host": "kgateway.kgateway-system.svc", "port": 9977, "tls": map[string]any{"enabled": true, "caCert": "ca"}},
+		"istio":          map[string]any{"enabled": true},
+		"readinessProbe": map[string]any{"httpGet": map[string]any{"path": "/envoy-hc", "port": 8082}},
+		"stats":          map[string]any{"enabled": true, "enableStatsRoute": true, "matcher": map[string]any{"inclusionList": []any{map[string]any{"prefix": "cluster."}}}},
 	})
 
 	// Merge in the curated fields, built as the controller builds them.
 	cfg := &kgateway.KubernetesProxyConfig{EnvoyContainer: &kgateway.EnvoyContainer{Bootstrap: &kgateway.EnvoyBootstrap{
-		DnsResolver:              &kgateway.DnsResolver{UdpMaxQueries: new(int32(50))},
-		MaxDownstreamConnections: new(int64(1000)),
+		DnsResolver:                       &kgateway.DnsResolver{UdpMaxQueries: new(int32(50))},
+		MaxDownstreamConnections:          new(int64(1000)),
+		EnableReadinessProbeProxyProtocol: new(true),
 	}}}
 	curated, err := curatedFields(curatedFieldRegistry, []CuratedParametersSource{{ProxyConfig: cfg}}, func() (*kgateway.KubernetesProxyConfig, error) {
 		return cfg, nil
