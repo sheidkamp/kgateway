@@ -84,6 +84,9 @@ var (
 type ControllerSuite struct {
 	suite.Suite
 
+	// gatewayConfig, when set, changes the GatewayConfig before the controller starts.
+	gatewayConfig func(cfg *GatewayConfig)
+
 	// fields below are set in SetupSuite
 	suitCtxCancelFn context.CancelFunc
 	env             *envtest.Environment
@@ -1312,6 +1315,9 @@ func (s *ControllerSuite) startController(
 		DiscoveryNamespaceFilter: fakeDiscoveryNamespaceFilter{},
 		CommonCollections:        commonCols,
 		GatewayParametersStatus:  s.paramsStatus,
+	}
+	if s.gatewayConfig != nil {
+		s.gatewayConfig(&gwCfg)
 	}
 
 	supportedFeatures := deployer.GetSupportedFeaturesForStandardGateway(true)
