@@ -5,8 +5,10 @@ import (
 	"testing"
 
 	envoybootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	envoycaresv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/network/dns_resolver/cares/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -367,4 +369,156 @@ func TestCuratedFieldConditionWording(t *testing.T) {
 	assert.Equal(t, settingsApplied+" "+
 		"The overlay sets paths kgateway manages, which can disconnect the proxy from the controller or break its probes: node (GatewayParameters default/gw-params).",
 		cond.Message)
+}
+
+// dnsResolverProxyConfig returns a spec.kube that sets bootstrap.dnsResolver with the
+// given udpMaxQueries, which may be nil.
+func dnsResolverProxyConfig(udpMaxQueries *int32) *kgateway.KubernetesProxyConfig {
+	return &kgateway.KubernetesProxyConfig{EnvoyContainer: &kgateway.EnvoyContainer{Bootstrap: &kgateway.EnvoyBootstrap{
+		DnsResolver: &kgateway.DnsResolver{UdpMaxQueries: udpMaxQueries},
+	}}}
+}
+
+// withDnsResolver returns gwp with bootstrap.dnsResolver set with the given udpMaxQueries.
+func withDnsResolver(gwp *kgateway.GatewayParameters, udpMaxQueries *int32) *kgateway.GatewayParameters {
+	gwp.Spec.Kube = dnsResolverProxyConfig(udpMaxQueries)
+	return gwp
+}
+
+// caresUdpMaxQueries returns the c-ares udp_max_queries of bs, and whether it is set.
+func caresUdpMaxQueries(t *testing.T, bs *envoybootstrapv3.Bootstrap) (uint32, bool) {
+	t.Helper()
+	resolver := bs.GetTypedDnsResolverConfig()
+	require.NotNil(t, resolver, "the bootstrap should have a DNS resolver")
+	require.Equal(t, caresDnsResolverName, resolver.GetName())
+	cares := &envoycaresv3.CaresDnsResolverConfig{}
+	require.NoError(t, resolver.GetTypedConfig().UnmarshalTo(cares))
+	return cares.GetUdpMaxQueries().GetValue(), cares.GetUdpMaxQueries() != nil
+}
+
+func TestBuildDnsResolver(t *testing.T) {
+	tests := []struct {
+		name          string
+		udpMaxQueries *int32
+		wantSet       bool
+		want          uint32
+	}{
+		{name: "0 sets no limit", udpMaxQueries: new(int32(0))},
+		{name: "a positive value is the limit", udpMaxQueries: new(int32(50)), wantSet: true, want: 50},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Build the partial.
+			partial, err := buildDnsResolver(dnsResolverProxyConfig(tc.udpMaxQueries), &envoybootstrapv3.Bootstrap{})
+			require.NoError(t, err)
+
+			// It sets only the c-ares resolver, with the limit.
+			got, set := caresUdpMaxQueries(t, partial)
+			assert.Equal(t, tc.wantSet, set, "udp_max_queries set")
+			assert.Equal(t, tc.want, got)
+			partial.TypedDnsResolverConfig = nil
+			assert.True(t, proto.Equal(&envoybootstrapv3.Bootstrap{}, partial), "the partial should set only the DNS resolver")
+		})
+	}
+
+	// Without udpMaxQueries, it builds nothing.
+	partial, err := buildDnsResolver(dnsResolverProxyConfig(nil), &envoybootstrapv3.Bootstrap{})
+	require.NoError(t, err)
+	assert.Nil(t, partial)
+}
+
+// The built resolver for udpMaxQueries 100 is the resolver the Helm template renders.
+func TestDnsResolverMatchesTemplate(t *testing.T) {
+	// Render the template and build the partial for the template's limit.
+	rendered := renderBootstrap(t, nil)
+	partial, err := buildDnsResolver(dnsResolverProxyConfig(new(int32(100))), rendered)
+	require.NoError(t, err)
+
+	// The resolvers are equal.
+	require.NotNil(t, rendered.GetTypedDnsResolverConfig(), "the template should render a DNS resolver")
+	assert.True(t, proto.Equal(rendered.GetTypedDnsResolverConfig(), partial.GetTypedDnsResolverConfig()),
+		"built %v, rendered %v", partial.GetTypedDnsResolverConfig(), rendered.GetTypedDnsResolverConfig())
+}
+
+func TestDnsResolverField(t *testing.T) {
+	tests := []struct {
+		name          string
+		classParams   *kgateway.GatewayParameters
+		gatewayParams *kgateway.GatewayParameters
+		wantSet       bool
+		want          uint32
+	}{
+		{
+			name:          "set by the Gateway's GatewayParameters",
+			gatewayParams: withDnsResolver(gatewayParams(), new(int32(50))),
+			wantSet:       true,
+			want:          50,
+		},
+		{
+			name:        "set by the GatewayClass's GatewayParameters",
+			classParams: withDnsResolver(emptyGatewayParameters(), new(int32(50))),
+			wantSet:     true,
+			want:        50,
+		},
+		{
+			name:          "set to 0, which removes the default limit",
+			gatewayParams: withDnsResolver(gatewayParams(), new(int32(0))),
+		},
+		{
+			name:          "set without udpMaxQueries by the Gateway: the GatewayClass's value is used",
+			classParams:   withDnsResolver(emptyGatewayParameters(), new(int32(50))),
+			gatewayParams: withDnsResolver(gatewayParams(), nil),
+			wantSet:       true,
+			want:          50,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Render the Gateway with kgateway's curated fields.
+			objs, report, err := bootstrapTestCase{
+				classParams:   tc.classParams,
+				gatewayParams: tc.gatewayParams,
+			}.render(t)
+			require.NoError(t, err)
+
+			// The bootstrap has the built resolver.
+			_, bs := renderedBootstrap(t, objs)
+			got, set := caresUdpMaxQueries(t, bs)
+			assert.Equal(t, tc.wantSet, set, "udp_max_queries set")
+			assert.Equal(t, tc.want, got)
+
+			// The condition says the settings are applied.
+			cond := bootstrapCondition(t, report)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status)
+			assert.Equal(t, conditions.KgatewayReasonBootstrapApplied, cond.Reason)
+			assert.Equal(t, settingsApplied, cond.Message)
+		})
+	}
+}
+
+func TestDnsResolverDefault(t *testing.T) {
+	tests := []struct {
+		name          string
+		gatewayParams *kgateway.GatewayParameters
+	}{
+		{name: "dnsResolver not set", gatewayParams: gatewayParams()},
+		{name: "dnsResolver set without udpMaxQueries", gatewayParams: withDnsResolver(gatewayParams(), nil)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Render the Gateway.
+			objs, report, err := bootstrapTestCase{gatewayParams: tc.gatewayParams}.render(t)
+			require.NoError(t, err)
+
+			// Helm renders the default, and the bootstrap does not go through the pipeline.
+			envoyYaml, bs := renderedBootstrap(t, objs)
+			got, set := caresUdpMaxQueries(t, bs)
+			assert.True(t, set, "udp_max_queries set")
+			assert.Equal(t, uint32(100), got)
+			assert.Contains(t, envoyYaml, "udp_max_queries: 100\n", "the bootstrap should keep the Helm template's formatting")
+			assert.NotContains(t, podTemplateAnnotations(t, objs), bootstrapoverlay.ValidationAnnotation)
+			require.NotNil(t, report)
+			assert.Empty(t, report.Conditions)
+		})
+	}
 }

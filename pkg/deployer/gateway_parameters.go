@@ -135,9 +135,6 @@ func defaultGatewayParameters(imageInfo *ImageInfo, omitDefaultSecurityContext b
 				EnvoyContainer: &kgateway.EnvoyContainer{
 					Bootstrap: &kgateway.EnvoyBootstrap{
 						LogLevel: new("info"),
-						DnsResolver: &kgateway.DnsResolver{
-							UdpMaxQueries: new(int32(100)),
-						},
 					},
 					Image: &kgateway.Image{
 						Registry:   new(imageInfo.Registry),
