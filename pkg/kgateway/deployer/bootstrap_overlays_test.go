@@ -516,8 +516,8 @@ func TestBootstrapOverlaysManagedPath(t *testing.T) {
 
 func TestBootstrapOverlaysGeneratedEntryManaged(t *testing.T) {
 	// Render a Gateway whose overlays replace the resource monitor that
-	// maxDownstreamConnections adds. Every named entry of the generated bootstrap is a
-	// managed path.
+	// maxDownstreamConnections adds. Every named entry of the generated bootstrap,
+	// including one a curated field adds, is a managed path.
 	gwp := withOverlay(t, gatewayParams(), `
 overload_manager:
   resource_monitors:
