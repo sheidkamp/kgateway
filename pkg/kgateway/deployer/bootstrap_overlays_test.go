@@ -57,6 +57,8 @@ type bootstrapTestCase struct {
 	override func(kgatewayValues deployer.HelmValuesGenerator) deployer.HelmValuesGenerator
 	// existing are other objects that already exist in the cluster; nil for none.
 	existing []client.Object
+	// xdsCACertPath enables xDS TLS with the CA in this file; empty leaves it off.
+	xdsCACertPath string
 }
 
 // render renders the Gateway's objects through the full deployer, including post-processing.
@@ -99,6 +101,10 @@ func (tc bootstrapTestCase) render(t *testing.T) ([]client.Object, *deployer.Pos
 	fakeClient := fake.NewClient(t, objs...)
 	inputs := defaultInputs(t, gwc, gw)
 	inputs.BootstrapValidator = tc.validator
+	if tc.xdsCACertPath != "" {
+		inputs.ControlPlane.XdsTLS = true
+		inputs.ControlPlane.XdsTlsCaPath = tc.xdsCACertPath
+	}
 	gwp := NewGatewayParameters(fakeClient, inputs)
 	if tc.override != nil {
 		gwp.WithHelmValuesGeneratorOverride(tc.override(gwp.kgwParameters))

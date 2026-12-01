@@ -108,6 +108,14 @@ func NewDeployer(
 	return d
 }
 
+// FieldManager returns the field manager that DeployObjsWithSource uses for server-side
+// apply. Another apply to an object the Deployer deployed must use the same field manager.
+// Otherwise the fields it sets move to a second manager, and the Deployer's next apply
+// does not remove them.
+func (d *Deployer) FieldManager() string {
+	return d.controllerName
+}
+
 func applyPatch(ctx context.Context, client apiclient.Client, fieldManager string, gvr schema.GroupVersionResource, name string, namespace string, data []byte, subresources ...string) error {
 	c := client.Dynamic().Resource(gvr).Namespace(namespace)
 	_, err := c.Patch(ctx, name, types.ApplyPatchType, data, metav1.PatchOptions{
