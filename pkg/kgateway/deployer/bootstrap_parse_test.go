@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
 	pkgdeployer "github.com/kgateway-dev/kgateway/v2/pkg/deployer"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/bootstrapoverlay"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/helm"
@@ -39,7 +40,7 @@ func TestGeneratedBootstrapParses(t *testing.T) {
 
 	// Check that the options took effect, so the test covers their `@type`s.
 	require.NotNil(t, bs.GetTypedDnsResolverConfig(), "dnsResolver should render")
-	require.NotEmpty(t, bs.GetOverloadManager().GetResourceMonitors(), "maxDownstreamConnections should render")
+	require.NotEmpty(t, bs.GetOverloadManager().GetResourceMonitors(), "maxDownstreamConnections should be merged")
 	require.Len(t, bs.GetStaticResources().GetListeners(), 2, "stats should render prometheus_listener")
 }
 
@@ -53,18 +54,34 @@ func TestGeneratedBootstrapValidates(t *testing.T) {
 }
 
 // renderFullBootstrap renders the envoy chart with every option that adds a `@type`
-// or a file reference to the bootstrap, and parses the bootstrap.
+// or a file reference to the bootstrap, merges in every curated field, and returns the
+// bootstrap.
 func renderFullBootstrap(t *testing.T) *envoybootstrapv3.Bootstrap {
 	t.Helper()
-	return renderBootstrap(t, map[string]any{
+
+	// Render the chart with every Helm option.
+	bs := renderBootstrap(t, map[string]any{
 		"logFormat":                         map[string]any{"json": map[string]any{"message": "%LOCAL_REPLY_BODY%"}},
 		"xds":                               map[string]any{"host": "kgateway.kgateway-system.svc", "port": 9977, "tls": map[string]any{"enabled": true, "caCert": "ca"}},
 		"istio":                             map[string]any{"enabled": true},
-		"maxDownstreamConnections":          1000,
 		"enableReadinessProbeProxyProtocol": true,
 		"readinessProbe":                    map[string]any{"httpGet": map[string]any{"path": "/envoy-hc", "port": 8082}},
 		"stats":                             map[string]any{"enabled": true, "enableStatsRoute": true, "matcher": map[string]any{"inclusionList": []any{map[string]any{"prefix": "cluster."}}}},
 	})
+
+	// Merge in the curated fields, built as the controller builds them.
+	cfg := &kgateway.KubernetesProxyConfig{EnvoyContainer: &kgateway.EnvoyContainer{Bootstrap: &kgateway.EnvoyBootstrap{
+		DnsResolver:              &kgateway.DnsResolver{UdpMaxQueries: new(int32(50))},
+		MaxDownstreamConnections: new(int64(1000)),
+	}}}
+	curated, err := curatedFields(curatedFieldRegistry, []CuratedParametersSource{{ProxyConfig: cfg}}, func() (*kgateway.KubernetesProxyConfig, error) {
+		return cfg, nil
+	})
+	require.NoError(t, err)
+	require.Len(t, curated, len(curatedFieldRegistry), "the config should set every curated field")
+	bs, err = bootstrapoverlay.ApplyCurated(bs, curated)
+	require.NoError(t, err)
+	return bs
 }
 
 // renderBootstrap renders the envoy chart with the given gateway values, added to the

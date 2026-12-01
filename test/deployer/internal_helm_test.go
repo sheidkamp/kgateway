@@ -298,10 +298,10 @@ wIDAQABMA0GCSqGSIb3DQEBCwUAA4IBAQBtestcertdata
 				t.Helper()
 				assert.Contains(t, outputYaml, "envoy.resource_monitors.global_downstream_max_connections",
 					"bootstrap should configure the global downstream max connections resource monitor")
-				// Helm values hold numbers as float64, which a bare {{ . }} prints in
-				// exponent form (1e+06) from one million up.
-				assert.Contains(t, outputYaml, "max_active_downstream_connections: 1000000",
-					"maxDownstreamConnections from GatewayParameters should be rendered as an integer")
+				// The controller writes the bootstrap with protojson, which writes an
+				// int64 as a decimal string. Envoy reads it as an integer.
+				assert.Contains(t, outputYaml, `max_active_downstream_connections: "1000000"`,
+					"maxDownstreamConnections from GatewayParameters should be written in full, not in exponent form")
 			},
 		},
 		{

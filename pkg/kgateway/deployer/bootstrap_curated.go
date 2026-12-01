@@ -52,6 +52,7 @@ type curatedField struct {
 // curatedFieldRegistry lists the curated fields, in the order they are merged.
 var curatedFieldRegistry = []curatedField{
 	dnsResolverField,
+	maxDownstreamConnectionsField,
 }
 
 // curatedFields returns the fields of registry that sources set, in registry order,

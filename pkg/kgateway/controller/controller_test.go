@@ -762,12 +762,13 @@ func (s *ControllerSuite) TestBootstrapConfigMapTooLargeWithoutOverlays() {
 		require.NoError(c, s.client.Update(ctx, cm))
 	}, defaultPollTimeout, 500*time.Millisecond, "timed out adding the earlier revision to the ConfigMap")
 
-	// Set maxDownstreamConnections, which adds an overload manager to the bootstrap, so
-	// the new revision is larger than the one it replaces.
+	// Lengthen the stats route's prefix rewrite, which the Helm template renders, so the
+	// new revision is larger than the one it replaces. A curated field would put the
+	// Gateway through the overlay pipeline, which reports a BootstrapApplied condition.
 	s.Require().EventuallyWithT(func(c *assert.CollectT) {
 		gwp := &kgateway.GatewayParameters{}
 		require.NoError(c, s.client.Get(ctx, key, gwp))
-		gwp.Spec.Kube.EnvoyContainer.Bootstrap.MaxDownstreamConnections = new(int64(100))
+		gwp.Spec.Kube.Stats = &kgateway.StatsConfig{RoutePrefixRewrite: new("/stats/prometheus?usedonly&filter=cluster")}
 		require.NoError(c, s.client.Update(ctx, gwp))
 	}, defaultPollTimeout, 500*time.Millisecond, "timed out updating GatewayParameters")
 
