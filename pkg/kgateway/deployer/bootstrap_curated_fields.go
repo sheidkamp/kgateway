@@ -1,12 +1,19 @@
 package deployer
 
 import (
+	"errors"
+
 	envoybootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	envoycorev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	envoylistenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	envoyoverloadv3 "github.com/envoyproxy/go-control-plane/envoy/config/overload/v3"
+	envoyproxyprotocolv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/proxy_protocol/v3"
 	envoycaresv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/network/dns_resolver/cares/v3"
 	envoydownstreamconnsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/downstream_connections/v3"
+	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
+	"k8s.io/utils/ptr"
 
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/utils"
@@ -91,6 +98,65 @@ func buildMaxDownstreamConnections(merged *kgateway.KubernetesProxyConfig, _ *en
 				Name:       downstreamConnectionsMonitorName,
 				ConfigType: &envoyoverloadv3.ResourceMonitor_TypedConfig{TypedConfig: typed},
 			}},
+		},
+	}, nil
+}
+
+// readinessListenerName is the name of the generated bootstrap's listener for the
+// readiness probe.
+const readinessListenerName = "readiness_listener"
+
+// readinessProbeProxyProtocolField builds bootstrap.enableReadinessProbeProxyProtocol as
+// the PROXY protocol listener filter on the readiness listener.
+var readinessProbeProxyProtocolField = curatedField{
+	path: "spec.kube.envoyContainer.bootstrap.enableReadinessProbeProxyProtocol",
+	isSet: func(kube *kgateway.KubernetesProxyConfig) bool {
+		return kube.GetEnvoyContainer().GetBootstrap().GetEnableReadinessProbeProxyProtocol() != nil
+	},
+	build: buildReadinessProbeProxyProtocol,
+}
+
+// buildReadinessProbeProxyProtocol returns a partial bootstrap with a copy of base's
+// readiness listener, with the PROXY protocol listener filter first. The filter accepts
+// connections without a PROXY protocol header. Static listeners merge by name and the
+// partial's listener replaces base's whole, so the partial carries the full listener. It
+// returns nil when merged does not enable the filter.
+func buildReadinessProbeProxyProtocol(merged *kgateway.KubernetesProxyConfig, base *envoybootstrapv3.Bootstrap) (*envoybootstrapv3.Bootstrap, error) {
+	// Check that the filter is enabled.
+	if !ptr.Deref(merged.GetEnvoyContainer().GetBootstrap().GetEnableReadinessProbeProxyProtocol(), false) {
+		return nil, nil
+	}
+
+	// Find the readiness listener in base. The Helm template always renders it.
+	var readiness *envoylistenerv3.Listener
+	for _, l := range base.GetStaticResources().GetListeners() {
+		if l.GetName() == readinessListenerName {
+			readiness = l
+			break
+		}
+	}
+	if readiness == nil {
+		return nil, errors.New("the generated bootstrap has no " + readinessListenerName)
+	}
+
+	// Build the filter.
+	typed, err := utils.MessageToAny(&envoyproxyprotocolv3.ProxyProtocol{
+		AllowRequestsWithoutProxyProtocol: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	filter := &envoylistenerv3.ListenerFilter{
+		Name:       wellknown.ProxyProtocol,
+		ConfigType: &envoylistenerv3.ListenerFilter_TypedConfig{TypedConfig: typed},
+	}
+
+	// Put it first on a copy of the listener.
+	listener := proto.CloneOf(readiness)
+	listener.ListenerFilters = append([]*envoylistenerv3.ListenerFilter{filter}, listener.GetListenerFilters()...)
+	return &envoybootstrapv3.Bootstrap{
+		StaticResources: &envoybootstrapv3.Bootstrap_StaticResources{
+			Listeners: []*envoylistenerv3.Listener{listener},
 		},
 	}, nil
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	envoybootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	envoylistenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	envoycaresv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/network/dns_resolver/cares/v3"
 	envoydownstreamconnsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/downstream_connections/v3"
 	"github.com/stretchr/testify/assert"
@@ -687,4 +688,216 @@ overload_manager:
 	assert.Equal(t, conditions.KgatewayReasonBootstrapPathsIgnored, cond.Reason)
 	assert.Contains(t, cond.Message,
 		"overload_manager.resource_monitors[name=envoy.resource_monitors.global_downstream_max_connections] (GatewayParameters default/gw-params)")
+}
+
+// readinessProbeProxyProtocolProxyConfig returns a spec.kube that sets
+// bootstrap.enableReadinessProbeProxyProtocol to enabled.
+func readinessProbeProxyProtocolProxyConfig(enabled bool) *kgateway.KubernetesProxyConfig {
+	return &kgateway.KubernetesProxyConfig{EnvoyContainer: &kgateway.EnvoyContainer{Bootstrap: &kgateway.EnvoyBootstrap{
+		EnableReadinessProbeProxyProtocol: new(enabled),
+	}}}
+}
+
+// withReadinessProbeProxyProtocol returns gwp with
+// bootstrap.enableReadinessProbeProxyProtocol set to enabled, keeping any overlay.
+func withReadinessProbeProxyProtocol(gwp *kgateway.GatewayParameters, enabled bool) *kgateway.GatewayParameters {
+	if gwp.Spec.Kube == nil {
+		gwp.Spec.Kube = &kgateway.KubernetesProxyConfig{}
+	}
+	if gwp.Spec.Kube.EnvoyContainer == nil {
+		gwp.Spec.Kube.EnvoyContainer = &kgateway.EnvoyContainer{}
+	}
+	if gwp.Spec.Kube.EnvoyContainer.Bootstrap == nil {
+		gwp.Spec.Kube.EnvoyContainer.Bootstrap = &kgateway.EnvoyBootstrap{}
+	}
+	gwp.Spec.Kube.EnvoyContainer.Bootstrap.EnableReadinessProbeProxyProtocol = new(enabled)
+	return gwp
+}
+
+// readinessListener returns bs's readiness listener, failing the test when it has none.
+func readinessListener(t *testing.T, bs *envoybootstrapv3.Bootstrap) *envoylistenerv3.Listener {
+	t.Helper()
+	for _, l := range bs.GetStaticResources().GetListeners() {
+		if l.GetName() == readinessListenerName {
+			return l
+		}
+	}
+	require.FailNow(t, "the bootstrap has no readiness listener")
+	return nil
+}
+
+// readinessListenerFilters returns the names of the listener filters on bs's readiness
+// listener.
+func readinessListenerFilters(t *testing.T, bs *envoybootstrapv3.Bootstrap) []string {
+	t.Helper()
+	var names []string
+	for _, f := range readinessListener(t, bs).GetListenerFilters() {
+		names = append(names, f.GetName())
+	}
+	return names
+}
+
+func TestBuildReadinessProbeProxyProtocol(t *testing.T) {
+	// Build the partial from the generated bootstrap.
+	base := renderBootstrap(t, nil)
+	original := proto.CloneOf(base)
+	partial, err := buildReadinessProbeProxyProtocol(readinessProbeProxyProtocolProxyConfig(true), base)
+	require.NoError(t, err)
+
+	// It sets only the readiness listener: base's listener with the filter added.
+	listeners := partial.GetStaticResources().GetListeners()
+	require.Len(t, listeners, 1)
+	assert.Equal(t, []string{"envoy.filters.listener.proxy_protocol"}, readinessListenerFilters(t, partial))
+	withoutFilter := proto.CloneOf(listeners[0])
+	withoutFilter.ListenerFilters = nil
+	assert.True(t, proto.Equal(readinessListener(t, base), withoutFilter), "the rest of the listener should be base's")
+	partial.StaticResources = nil
+	assert.True(t, proto.Equal(&envoybootstrapv3.Bootstrap{}, partial), "the partial should set only the listener")
+
+	// base is not modified.
+	assert.True(t, proto.Equal(original, base), "the builder should not modify base")
+
+	// When the field is false or not set, it builds nothing.
+	for _, cfg := range []*kgateway.KubernetesProxyConfig{readinessProbeProxyProtocolProxyConfig(false), {}} {
+		partial, err = buildReadinessProbeProxyProtocol(cfg, base)
+		require.NoError(t, err)
+		assert.Nil(t, partial)
+	}
+
+	// Without a readiness listener in base, it fails.
+	_, err = buildReadinessProbeProxyProtocol(readinessProbeProxyProtocolProxyConfig(true), &envoybootstrapv3.Bootstrap{})
+	require.EqualError(t, err, "the generated bootstrap has no readiness_listener")
+}
+
+// The built listener is what the Helm template rendered for the same values, saved in
+// testdata before the template block was removed.
+func TestReadinessProbeProxyProtocolMatchesTemplate(t *testing.T) {
+	// Parse what the template rendered.
+	raw, err := os.ReadFile("testdata/curated/readiness-probe-proxy-protocol.yaml")
+	require.NoError(t, err)
+	rendered, err := bootstrapoverlay.ParseBootstrap(raw)
+	require.NoError(t, err)
+
+	// Build the partial from the bootstrap the template renders now.
+	partial, err := buildReadinessProbeProxyProtocol(readinessProbeProxyProtocolProxyConfig(true), renderBootstrap(t, nil))
+	require.NoError(t, err)
+
+	// They are equal.
+	assert.True(t, proto.Equal(rendered, partial), "built %v, rendered %v", partial, rendered)
+}
+
+func TestReadinessProbeProxyProtocolField(t *testing.T) {
+	tests := []struct {
+		name          string
+		classParams   *kgateway.GatewayParameters
+		gatewayParams *kgateway.GatewayParameters
+		want          []string
+	}{
+		{
+			name:          "enabled by the Gateway's GatewayParameters",
+			gatewayParams: withReadinessProbeProxyProtocol(gatewayParams(), true),
+			want:          []string{"envoy.filters.listener.proxy_protocol"},
+		},
+		{
+			name:        "enabled by the GatewayClass's GatewayParameters",
+			classParams: withReadinessProbeProxyProtocol(emptyGatewayParameters(), true),
+			want:        []string{"envoy.filters.listener.proxy_protocol"},
+		},
+		{
+			name:          "enabled by the GatewayClass's and disabled by the Gateway's",
+			classParams:   withReadinessProbeProxyProtocol(emptyGatewayParameters(), true),
+			gatewayParams: withReadinessProbeProxyProtocol(gatewayParams(), false),
+		},
+		{
+			name:          "disabled by the Gateway's GatewayParameters",
+			gatewayParams: withReadinessProbeProxyProtocol(gatewayParams(), false),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Render the Gateway with kgateway's curated fields.
+			objs, report, err := bootstrapTestCase{
+				classParams:   tc.classParams,
+				gatewayParams: tc.gatewayParams,
+			}.render(t)
+			require.NoError(t, err)
+
+			// The readiness listener has the filter only when the merged value enables it.
+			_, bs := renderedBootstrap(t, objs)
+			assert.Equal(t, tc.want, readinessListenerFilters(t, bs))
+
+			// The field is set, so the Gateway goes through the pipeline even when the
+			// value adds nothing, and the condition says the settings are applied.
+			cond := bootstrapCondition(t, report)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status)
+			assert.Equal(t, conditions.KgatewayReasonBootstrapApplied, cond.Reason)
+			assert.Equal(t, settingsApplied, cond.Message)
+		})
+	}
+}
+
+func TestReadinessProbeProxyProtocolUnset(t *testing.T) {
+	// Render a Gateway whose GatewayParameters do not set the field.
+	objs, report, err := bootstrapTestCase{gatewayParams: gatewayParams()}.render(t)
+	require.NoError(t, err)
+
+	// The readiness listener has no listener filters, and the Gateway does not go
+	// through the pipeline.
+	_, bs := renderedBootstrap(t, objs)
+	assert.Empty(t, readinessListenerFilters(t, bs))
+	require.NotNil(t, report)
+	assert.Empty(t, report.Conditions)
+}
+
+func TestReadinessProbeProxyProtocolOverlay(t *testing.T) {
+	// The overlay replaces the readiness listener with one on port 8083 and no listener
+	// filters.
+	const overlay = `
+static_resources:
+  listeners:
+  - name: readiness_listener
+    address: {socket_address: {address: 0.0.0.0, port_value: 8083}}`
+	const path = "static_resources.listeners[name=readiness_listener] (GatewayParameters default/gw-params)"
+	tests := []struct {
+		name         string
+		managedPaths apisettings.BootstrapOverlayManagedPathsMode
+		wantPort     uint32
+		wantFilters  []string
+		wantReason   string
+	}{
+		{
+			name:         "WARN: the overlay's listener replaces the built one, filter included",
+			managedPaths: apisettings.BootstrapOverlayManagedPathsWarn,
+			wantPort:     8083,
+			wantReason:   conditions.KgatewayReasonBootstrapManagedPathsOverridden,
+		},
+		{
+			name:         "PRUNE: the overlay's listener is dropped and the built one stays",
+			managedPaths: apisettings.BootstrapOverlayManagedPathsPrune,
+			wantPort:     8082,
+			wantFilters:  []string{"envoy.filters.listener.proxy_protocol"},
+			wantReason:   conditions.KgatewayReasonBootstrapPathsIgnored,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Render a Gateway that enables the filter and has the overlay.
+			objs, report, err := bootstrapTestCase{
+				gatewayParams: withReadinessProbeProxyProtocol(withOverlay(t, gatewayParams(), overlay), true),
+				managedPaths:  tc.managedPaths,
+			}.render(t)
+			require.NoError(t, err)
+
+			// The readiness listener is the one the mode keeps.
+			_, bs := renderedBootstrap(t, objs)
+			assert.Equal(t, tc.wantPort, readinessListener(t, bs).GetAddress().GetSocketAddress().GetPortValue())
+			assert.Equal(t, tc.wantFilters, readinessListenerFilters(t, bs))
+
+			// The condition names the listener as a managed path.
+			cond := bootstrapCondition(t, report)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status)
+			assert.Equal(t, tc.wantReason, cond.Reason)
+			assert.Contains(t, cond.Message, path)
+		})
+	}
 }

@@ -79,9 +79,6 @@ type HelmGateway struct {
 	Env               []corev1.EnvVar              `json:"env,omitempty"`
 	ExtraVolumeMounts []corev1.VolumeMount         `json:"extraVolumeMounts,omitempty"`
 
-	// envoy bootstrap values
-	EnableReadinessProbeProxyProtocol *bool `json:"enableReadinessProbeProxyProtocol,omitempty"`
-
 	// BindIpv6 selects the bind family for the proxy's own listeners (readiness,
 	// stats). It tracks the ListenerBindIpv6 setting that drives the bind family
 	// of the translated data-plane listeners.
