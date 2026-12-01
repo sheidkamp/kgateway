@@ -10,7 +10,6 @@ import (
 
 	istioslices "istio.io/istio/pkg/slices"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/ptr"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
@@ -412,18 +411,6 @@ func ApplyKubernetesProxyConfigValues(gateway *HelmGateway, cfg *kgateway.Kubern
 		return err
 	}
 	gateway.ComponentLogLevel = &compLogLevelStr
-
-	// Extract DNS resolver configuration
-	dnsResolverConfig := envoyContainerConfig.GetBootstrap().GetDnsResolver()
-	if dnsResolverConfig != nil {
-		var udpMaxQueries *int32
-		if maybeMaxQ := ptr.Deref(dnsResolverConfig.GetUdpMaxQueries(), 0); maybeMaxQ > 0 {
-			udpMaxQueries = &maybeMaxQ
-		}
-		gateway.DnsResolver = &HelmDnsResolver{
-			UdpMaxQueries: udpMaxQueries,
-		}
-	}
 
 	gateway.EnableReadinessProbeProxyProtocol = envoyContainerConfig.GetBootstrap().GetEnableReadinessProbeProxyProtocol()
 	gateway.MaxDownstreamConnections = envoyContainerConfig.GetBootstrap().GetMaxDownstreamConnections()

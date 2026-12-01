@@ -80,9 +80,8 @@ type HelmGateway struct {
 	ExtraVolumeMounts []corev1.VolumeMount         `json:"extraVolumeMounts,omitempty"`
 
 	// envoy bootstrap values
-	DnsResolver                       *HelmDnsResolver `json:"dnsResolver,omitempty"`
-	EnableReadinessProbeProxyProtocol *bool            `json:"enableReadinessProbeProxyProtocol,omitempty"`
-	MaxDownstreamConnections          *int64           `json:"maxDownstreamConnections,omitempty"`
+	EnableReadinessProbeProxyProtocol *bool  `json:"enableReadinessProbeProxyProtocol,omitempty"`
+	MaxDownstreamConnections          *int64 `json:"maxDownstreamConnections,omitempty"`
 
 	// BindIpv6 selects the bind family for the proxy's own listeners (readiness,
 	// stats). It tracks the ListenerBindIpv6 setting that drives the bind family
@@ -142,10 +141,6 @@ type HelmXds struct {
 type HelmXdsTls struct {
 	Enabled *bool   `json:"enabled,omitempty"`
 	CaCert  *string `json:"caCert,omitempty"`
-}
-
-type HelmDnsResolver struct {
-	UdpMaxQueries *int32 `json:"udpMaxQueries,omitempty"`
 }
 
 type HelmIstio struct {

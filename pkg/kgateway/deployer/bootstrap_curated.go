@@ -50,7 +50,9 @@ type curatedField struct {
 }
 
 // curatedFieldRegistry lists the curated fields, in the order they are merged.
-var curatedFieldRegistry = []curatedField{}
+var curatedFieldRegistry = []curatedField{
+	dnsResolverField,
+}
 
 // curatedFields returns the fields of registry that sources set, in registry order,
 // each built from the configuration merged returns. merged is called once, and only

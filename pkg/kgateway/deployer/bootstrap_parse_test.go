@@ -1,6 +1,7 @@
 package deployer
 
 import (
+	"maps"
 	"testing"
 
 	envoybootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
@@ -55,25 +56,37 @@ func TestGeneratedBootstrapValidates(t *testing.T) {
 // or a file reference to the bootstrap, and parses the bootstrap.
 func renderFullBootstrap(t *testing.T) *envoybootstrapv3.Bootstrap {
 	t.Helper()
+	return renderBootstrap(t, map[string]any{
+		"logFormat":                         map[string]any{"json": map[string]any{"message": "%LOCAL_REPLY_BODY%"}},
+		"xds":                               map[string]any{"host": "kgateway.kgateway-system.svc", "port": 9977, "tls": map[string]any{"enabled": true, "caCert": "ca"}},
+		"istio":                             map[string]any{"enabled": true},
+		"maxDownstreamConnections":          1000,
+		"enableReadinessProbeProxyProtocol": true,
+		"readinessProbe":                    map[string]any{"httpGet": map[string]any{"path": "/envoy-hc", "port": 8082}},
+		"stats":                             map[string]any{"enabled": true, "enableStatsRoute": true, "matcher": map[string]any{"inclusionList": []any{map[string]any{"prefix": "cluster."}}}},
+	})
+}
+
+// renderBootstrap renders the envoy chart with the given gateway values, added to the
+// values every render needs, and parses the bootstrap.
+func renderBootstrap(t *testing.T, gatewayValues map[string]any) *envoybootstrapv3.Bootstrap {
+	t.Helper()
+
+	// Add the values every render needs.
+	values := map[string]any{
+		"name":             "gw",
+		"fullnameOverride": "gw",
+		"gatewayName":      "gw",
+		"image":            map[string]any{"registry": "cr.kgateway.dev", "repository": "envoy-wrapper", "tag": "test"},
+		"xds":              map[string]any{"host": "kgateway.kgateway-system.svc", "port": 9977},
+	}
+	maps.Copy(values, gatewayValues)
 
 	// Render the chart.
 	chart, err := loadChart(helm.EnvoyHelmChart)
 	require.NoError(t, err)
 	d := pkgdeployer.NewDeployer("test-controller", schemes.GatewayScheme(), nil, chart, nil, nil)
-	objs, err := d.RenderChartToObjects("default", "gw", map[string]any{"gateway": map[string]any{
-		"name":                              "gw",
-		"fullnameOverride":                  "gw",
-		"gatewayName":                       "gw",
-		"image":                             map[string]any{"registry": "cr.kgateway.dev", "repository": "envoy-wrapper", "tag": "test"},
-		"logFormat":                         map[string]any{"json": map[string]any{"message": "%LOCAL_REPLY_BODY%"}},
-		"xds":                               map[string]any{"host": "kgateway.kgateway-system.svc", "port": 9977, "tls": map[string]any{"enabled": true, "caCert": "ca"}},
-		"istio":                             map[string]any{"enabled": true},
-		"dnsResolver":                       map[string]any{"udpMaxQueries": 50},
-		"maxDownstreamConnections":          1000,
-		"enableReadinessProbeProxyProtocol": true,
-		"readinessProbe":                    map[string]any{"httpGet": map[string]any{"path": "/envoy-hc", "port": 8082}},
-		"stats":                             map[string]any{"enabled": true, "enableStatsRoute": true, "matcher": map[string]any{"inclusionList": []any{map[string]any{"prefix": "cluster."}}}},
-	}})
+	objs, err := d.RenderChartToObjects("default", "gw", map[string]any{"gateway": values})
 	require.NoError(t, err)
 
 	// Parse the bootstrap from the ConfigMap.
