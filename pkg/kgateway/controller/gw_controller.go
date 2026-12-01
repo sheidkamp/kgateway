@@ -364,6 +364,27 @@ func (r *gatewayReconciler) Reconcile(req types.NamespacedName) (rErr error) {
 	logger.Info("reconciling Gateway", "ref", req)
 	ctx := r.ctx
 	objs, report, err := r.deployer.GetObjsToDeployWithReport(ctx, gw)
+
+	// If the Gateway's objects are not all applied, write the current xDS CA to the
+	// Gateway's existing ConfigMap when it holds a different one. The running proxy needs
+	// the current CA to verify the controller. A failed write is added to the returned
+	// error, so the reconcile is retried.
+	deployed := false
+	defer func() {
+		if deployed || ctx.Err() != nil {
+			return
+		}
+		caErr := r.gwParams.WriteXdsCACert(ctx, gw, r.controllerName)
+		if caErr == nil {
+			return
+		}
+		caErr = fmt.Errorf("failed to write the new xDS CA to the bootstrap ConfigMap of Gateway %s, so its proxy still has the old CA; retrying: %w", req, caErr)
+		if rErr != nil {
+			caErr = fmt.Errorf("%w; %w", rErr, caErr)
+		}
+		rErr = caErr
+	}()
+
 	if errors.Is(err, internaldeployer.ErrNoValidPorts) {
 		// ErrNoValidPorts is only returned once the GatewayParameters resolve, so the
 		// parameters are valid; the listener ports' own status is reported from the
@@ -470,6 +491,7 @@ func (r *gatewayReconciler) Reconcile(req types.NamespacedName) (rErr error) {
 	if err != nil {
 		return err
 	}
+	deployed = true
 
 	// Prune any PDB/HPA/VPA resources that are no longer desired
 	err = r.deployer.PruneRemovedResources(ctx, gw, objs)
