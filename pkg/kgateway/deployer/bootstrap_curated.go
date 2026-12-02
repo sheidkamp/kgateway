@@ -52,6 +52,7 @@ var curatedFieldRegistry = []curatedField{
 	maxDownstreamConnectionsField,
 	readinessProbeProxyProtocolField,
 	statsMatcherField,
+	logFormatField,
 }
 
 // curatedFields returns the fields of registry that sources set, in registry order,
