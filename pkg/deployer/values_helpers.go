@@ -375,7 +375,6 @@ func ApplyKubernetesProxyConfigValues(gateway *HelmGateway, cfg *kgateway.Kubern
 	gateway.PriorityClassName = podConfig.GetPriorityClassName()
 
 	gateway.DataPlaneType = DataPlaneEnvoy
-	gateway.LogFormat = envoyContainerConfig.GetBootstrap().GetLogFormat()
 	gateway.LogLevel = envoyContainerConfig.GetBootstrap().GetLogLevel()
 	compLogLevels := envoyContainerConfig.GetBootstrap().GetComponentLogLevels()
 	compLogLevelStr, err := ComponentLogLevelsToString(compLogLevels)

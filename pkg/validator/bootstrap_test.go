@@ -503,6 +503,11 @@ func TestDockerValidator_ValidateBootstrap(t *testing.T) {
 		assert.Contains(t, err.Error(), "/proxy/only/")
 	})
 
+	t.Run("a text log format is accepted", func(t *testing.T) {
+		bs := parseTestBootstrap(t, `{application_log_config: {log_format: {text_format: "[%Y-%m-%d %T.%e][%t][%l][%n] [%g:%#] %v"}}}`)
+		require.NoError(t, v.ValidateBootstrap(t.Context(), bs))
+	})
+
 	t.Run("an invalid log format is rejected", func(t *testing.T) {
 		bs := parseTestBootstrap(t, `{application_log_config: {log_format: {json_format: {message: "%v"}}}}`)
 		err := v.ValidateBootstrap(t.Context(), bs)

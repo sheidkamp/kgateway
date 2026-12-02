@@ -14,7 +14,9 @@ import (
 	envoydownstreamconnsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/downstream_connections/v3"
 	envoymatcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"k8s.io/utils/ptr"
 
@@ -203,6 +205,49 @@ func buildStatsMatcher(merged *kgateway.KubernetesProxyConfig, _ *envoybootstrap
 	// Set it as the bootstrap's stats matcher.
 	return &envoybootstrapv3.Bootstrap{
 		StatsConfig: &envoymetricsv3.StatsConfig{StatsMatcher: sm},
+	}, nil
+}
+
+// logFormatTemplateFields are the envoyinit template fields a logFormat value may
+// reference. The proxy container sets each from the downward API, and Kubernetes limits
+// their values to characters that cannot change the YAML around them.
+var logFormatTemplateFields = []string{"PodName", "PodNamespace", "PodUID", "NodeName"}
+
+// logFormatField builds bootstrap.logFormat as the bootstrap's
+// application_log_config.log_format.
+var logFormatField = curatedField{
+	path: "spec.kube.envoyContainer.bootstrap.logFormat",
+	isSet: func(kube *kgateway.KubernetesProxyConfig) bool {
+		return kube.GetEnvoyContainer().GetBootstrap().GetLogFormat() != nil
+	},
+	build:          buildLogFormat,
+	templateFields: logFormatTemplateFields,
+}
+
+// buildLogFormat returns a partial bootstrap with the application log format: json as
+// json_format, or else text as text_format. It returns nil when merged sets neither.
+func buildLogFormat(merged *kgateway.KubernetesProxyConfig, _ *envoybootstrapv3.Bootstrap) (*envoybootstrapv3.Bootstrap, error) {
+	// Build the format that is set.
+	lf := merged.GetEnvoyContainer().GetBootstrap().GetLogFormat()
+	format := &envoybootstrapv3.Bootstrap_ApplicationLogConfig_LogFormat{}
+	switch {
+	case lf == nil:
+		return nil, nil
+	case lf.JSON != nil:
+		s := &structpb.Struct{}
+		if err := protojson.Unmarshal(lf.JSON.Raw, s); err != nil {
+			return nil, bootstrapoverlay.InvalidValue(fmt.Errorf("json is not a JSON object: %w", err))
+		}
+		format.LogFormat = &envoybootstrapv3.Bootstrap_ApplicationLogConfig_LogFormat_JsonFormat{JsonFormat: s}
+	case lf.Text != nil:
+		format.LogFormat = &envoybootstrapv3.Bootstrap_ApplicationLogConfig_LogFormat_TextFormat{TextFormat: *lf.Text}
+	default:
+		return nil, nil
+	}
+
+	// Set it as the bootstrap's application log format.
+	return &envoybootstrapv3.Bootstrap{
+		ApplicationLogConfig: &envoybootstrapv3.Bootstrap_ApplicationLogConfig{LogFormat: format},
 	}, nil
 }
 

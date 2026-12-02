@@ -1,0 +1,21 @@
+# The log format the Helm template rendered for this logFormat, before the controller
+# built it. TestLogFormatMatchesTemplate compares the built partial to it.
+#
+#   json:
+#     level: '%l'
+#     "true": "true"
+#     num: "123"
+#     nested:
+#       message: '%j'
+#       fixed: 'a: b # c'
+#     quoted: '"q" \ x'
+application_log_config:
+  log_format:
+    json_format:
+      level: '%l'
+      "true": "true"
+      num: "123"
+      nested:
+        message: '%j'
+        fixed: 'a: b # c'
+      quoted: '"q" \ x'

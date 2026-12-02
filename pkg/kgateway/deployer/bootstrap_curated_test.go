@@ -1,6 +1,7 @@
 package deployer
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -1161,6 +1163,247 @@ func TestStatsMatcherOverlay(t *testing.T) {
 	assert.Equal(t, []string{"prefix=overlay.", "prefix=curated."}, patterns)
 
 	// The stats matcher has no named entries, so no managed path is reported.
+	cond := bootstrapCondition(t, report)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, conditions.KgatewayReasonBootstrapApplied, cond.Reason)
+}
+
+// textLogFormat returns a logFormat with text set to text.
+func textLogFormat(text string) *kgateway.LogFormat {
+	return &kgateway.LogFormat{Text: new(text)}
+}
+
+// jsonLogFormat returns a logFormat with json set to raw.
+func jsonLogFormat(raw string) *kgateway.LogFormat {
+	return &kgateway.LogFormat{JSON: &runtime.RawExtension{Raw: []byte(raw)}}
+}
+
+// logFormatProxyConfig returns a spec.kube that sets bootstrap.logFormat to lf.
+func logFormatProxyConfig(lf *kgateway.LogFormat) *kgateway.KubernetesProxyConfig {
+	return &kgateway.KubernetesProxyConfig{EnvoyContainer: &kgateway.EnvoyContainer{
+		Bootstrap: &kgateway.EnvoyBootstrap{LogFormat: lf},
+	}}
+}
+
+// withLogFormat returns gwp with bootstrap.logFormat set to lf, keeping any overlay.
+func withLogFormat(gwp *kgateway.GatewayParameters, lf *kgateway.LogFormat) *kgateway.GatewayParameters {
+	if gwp.Spec.Kube == nil {
+		gwp.Spec.Kube = &kgateway.KubernetesProxyConfig{}
+	}
+	if gwp.Spec.Kube.EnvoyContainer == nil {
+		gwp.Spec.Kube.EnvoyContainer = &kgateway.EnvoyContainer{}
+	}
+	if gwp.Spec.Kube.EnvoyContainer.Bootstrap == nil {
+		gwp.Spec.Kube.EnvoyContainer.Bootstrap = &kgateway.EnvoyBootstrap{}
+	}
+	gwp.Spec.Kube.EnvoyContainer.Bootstrap.LogFormat = lf
+	return gwp
+}
+
+// logFormatOf returns bs's application log format as "text=" and the text format, or
+// "json=" and the JSON format with its keys sorted. It returns "" when bs sets neither.
+func logFormatOf(t *testing.T, bs *envoybootstrapv3.Bootstrap) string {
+	t.Helper()
+	lf := bs.GetApplicationLogConfig().GetLogFormat()
+	switch {
+	case lf.GetJsonFormat() != nil:
+		j, err := json.Marshal(lf.GetJsonFormat().AsMap())
+		require.NoError(t, err)
+		return "json=" + string(j)
+	case lf.GetLogFormat() != nil:
+		return "text=" + lf.GetTextFormat()
+	}
+	return ""
+}
+
+func TestBuildLogFormat(t *testing.T) {
+	tests := []struct {
+		name string
+		lf   *kgateway.LogFormat
+		want string
+	}{
+		{
+			name: "text",
+			lf:   textLogFormat("[%l] %v"),
+			want: "text=[%l] %v",
+		},
+		{
+			name: "empty text",
+			lf:   textLogFormat(""),
+			want: "text=",
+		},
+		{
+			name: "json, nested",
+			lf:   jsonLogFormat(`{"level":"%l","nested":{"message":"%j"}}`),
+			want: `json={"level":"%l","nested":{"message":"%j"}}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Build the partial.
+			partial, err := buildLogFormat(logFormatProxyConfig(tc.lf), &envoybootstrapv3.Bootstrap{})
+			require.NoError(t, err)
+
+			// It sets only the application log format.
+			assert.Equal(t, tc.want, logFormatOf(t, partial))
+			partial.ApplicationLogConfig.LogFormat = nil
+			assert.True(t, proto.Equal(&envoybootstrapv3.Bootstrap{ApplicationLogConfig: &envoybootstrapv3.Bootstrap_ApplicationLogConfig{}}, partial),
+				"the partial should set only application_log_config.log_format")
+		})
+	}
+
+	// Without a format, it builds nothing.
+	for _, lf := range []*kgateway.LogFormat{nil, {}} {
+		partial, err := buildLogFormat(logFormatProxyConfig(lf), &envoybootstrapv3.Bootstrap{})
+		require.NoError(t, err)
+		assert.Nil(t, partial)
+	}
+}
+
+func TestBuildLogFormatJSONNotObject(t *testing.T) {
+	for _, raw := range []string{`["%l"]`, `"%l"`, `null`} {
+		t.Run(raw, func(t *testing.T) {
+			// Build the partial from a json that is not an object.
+			_, err := buildLogFormat(logFormatProxyConfig(jsonLogFormat(raw)), &envoybootstrapv3.Bootstrap{})
+
+			// The value is reported as invalid.
+			require.ErrorContains(t, err, "json is not a JSON object")
+			_, err = bootstrapoverlay.ApplyCurated(&envoybootstrapv3.Bootstrap{}, []bootstrapoverlay.CuratedField{{
+				Field: logFormatField.path,
+				Build: func(base *envoybootstrapv3.Bootstrap) (*envoybootstrapv3.Bootstrap, error) {
+					return buildLogFormat(logFormatProxyConfig(jsonLogFormat(raw)), base)
+				},
+			}})
+			_, ok := errors.AsType[*bootstrapoverlay.InvalidCuratedFieldError](err)
+			assert.True(t, ok, "expected an *InvalidCuratedFieldError, got %v", err)
+		})
+	}
+}
+
+// The built log format is what the Helm template rendered for the same values, saved in
+// testdata before the template block was removed.
+func TestLogFormatMatchesTemplate(t *testing.T) {
+	tests := []struct {
+		fixture string
+		lf      *kgateway.LogFormat
+	}{
+		{
+			fixture: "log-format-text.yaml",
+			lf:      textLogFormat(`[%Y-%m-%d %T.%e][%l][%n] "%v" \ 'x' # y: z`),
+		},
+		{
+			fixture: "log-format-json.yaml",
+			lf:      jsonLogFormat(`{"level":"%l","true":"true","num":"123","nested":{"message":"%j","fixed":"a: b # c"},"quoted":"\"q\" \\ x"}`),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.fixture, func(t *testing.T) {
+			// Parse what the template rendered.
+			raw, err := os.ReadFile("testdata/curated/" + tc.fixture)
+			require.NoError(t, err)
+			rendered, err := bootstrapoverlay.ParseBootstrap(raw)
+			require.NoError(t, err)
+
+			// Build the partial for the same values.
+			partial, err := buildLogFormat(logFormatProxyConfig(tc.lf), &envoybootstrapv3.Bootstrap{})
+			require.NoError(t, err)
+
+			// They are equal.
+			assert.True(t, proto.Equal(rendered, partial), "built %v, rendered %v", partial, rendered)
+		})
+	}
+}
+
+func TestLogFormatField(t *testing.T) {
+	tests := []struct {
+		name          string
+		classParams   *kgateway.GatewayParameters
+		gatewayParams *kgateway.GatewayParameters
+		want          string
+	}{
+		{
+			name:          "set by the Gateway's GatewayParameters",
+			gatewayParams: withLogFormat(gatewayParams(), textLogFormat("gateway %v")),
+			want:          "text=gateway %v",
+		},
+		{
+			name:        "set by the GatewayClass's GatewayParameters",
+			classParams: withLogFormat(emptyGatewayParameters(), textLogFormat("class %v")),
+			want:        "text=class %v",
+		},
+		{
+			name:          "set by both: the Gateway's json replaces the GatewayClass's whole",
+			classParams:   withLogFormat(emptyGatewayParameters(), jsonLogFormat(`{"class":"%l","both":"class"}`)),
+			gatewayParams: withLogFormat(gatewayParams(), jsonLogFormat(`{"both":"gateway"}`)),
+			want:          `json={"both":"gateway"}`,
+		},
+		{
+			name:          "set by both: the Gateway's text replaces the GatewayClass's json",
+			classParams:   withLogFormat(emptyGatewayParameters(), jsonLogFormat(`{"class":"%l"}`)),
+			gatewayParams: withLogFormat(gatewayParams(), textLogFormat("gateway %v")),
+			want:          "text=gateway %v",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Render the Gateway with kgateway's curated fields.
+			objs, report, err := bootstrapTestCase{
+				classParams:   tc.classParams,
+				gatewayParams: tc.gatewayParams,
+			}.render(t)
+			require.NoError(t, err)
+
+			// The bootstrap has the log format.
+			_, bs := renderedBootstrap(t, objs)
+			assert.Equal(t, tc.want, logFormatOf(t, bs))
+
+			// The condition says the settings are applied.
+			cond := bootstrapCondition(t, report)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status)
+			assert.Equal(t, conditions.KgatewayReasonBootstrapApplied, cond.Reason)
+			assert.Equal(t, settingsApplied, cond.Message)
+		})
+	}
+}
+
+func TestLogFormatUnset(t *testing.T) {
+	// Render a Gateway whose GatewayParameters do not set logFormat.
+	objs, report, err := bootstrapTestCase{gatewayParams: gatewayParams()}.render(t)
+	require.NoError(t, err)
+
+	// The bootstrap has no application_log_config, and does not go through the pipeline.
+	_, bs := renderedBootstrap(t, objs)
+	assert.Nil(t, bs.GetApplicationLogConfig())
+	require.NotNil(t, report)
+	assert.Empty(t, report.Conditions)
+}
+
+func TestLogFormatJSONNotObject(t *testing.T) {
+	// Render a Gateway whose logFormat json is a list. The CRD does not allow it.
+	_, _, err := bootstrapTestCase{
+		gatewayParams: withLogFormat(gatewayParams(), jsonLogFormat(`["%l"]`)),
+	}.render(t)
+
+	// The value is reported as invalid, and the error names the field.
+	overlayErr, ok := errors.AsType[*BootstrapOverlayError](err)
+	require.True(t, ok, "expected a *BootstrapOverlayError, got %v", err)
+	assert.Equal(t, conditions.KgatewayReasonBootstrapInvalidValue, overlayErr.Reason)
+	assert.ErrorContains(t, overlayErr, "spec.kube.envoyContainer.bootstrap.logFormat in GatewayParameters default/gw-params: json is not a JSON object")
+}
+
+func TestLogFormatOverlay(t *testing.T) {
+	// Render a Gateway that sets logFormat json and an overlay with a text format.
+	gwp := withOverlay(t, gatewayParams(), `{application_log_config: {log_format: {text_format: "overlay %v"}}}`)
+	objs, report, err := bootstrapTestCase{
+		gatewayParams: withLogFormat(gwp, jsonLogFormat(`{"curated":"%v"}`)),
+	}.render(t)
+	require.NoError(t, err)
+
+	// The overlay's format replaces the built one.
+	_, bs := renderedBootstrap(t, objs)
+	assert.Equal(t, "text=overlay %v", logFormatOf(t, bs))
+
+	// The log format has no named entries, so no managed path is reported.
 	cond := bootstrapCondition(t, report)
 	assert.Equal(t, metav1.ConditionTrue, cond.Status)
 	assert.Equal(t, conditions.KgatewayReasonBootstrapApplied, cond.Reason)

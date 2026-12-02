@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/shared"
@@ -44,6 +45,7 @@ func TestGeneratedBootstrapParses(t *testing.T) {
 	require.NotEmpty(t, bs.GetOverloadManager().GetResourceMonitors(), "maxDownstreamConnections should be merged")
 	require.NotEmpty(t, readinessListener(t, bs).GetListenerFilters(), "enableReadinessProbeProxyProtocol should be merged")
 	require.NotNil(t, bs.GetStatsConfig().GetStatsMatcher(), "stats.matcher should be merged")
+	require.NotNil(t, bs.GetApplicationLogConfig().GetLogFormat().GetJsonFormat(), "logFormat should be merged")
 	require.Len(t, bs.GetStaticResources().GetListeners(), 2, "stats should render prometheus_listener")
 }
 
@@ -64,7 +66,6 @@ func renderFullBootstrap(t *testing.T) *envoybootstrapv3.Bootstrap {
 
 	// Render the chart with every Helm option.
 	bs := renderBootstrap(t, map[string]any{
-		"logFormat":      map[string]any{"json": map[string]any{"message": "%LOCAL_REPLY_BODY%"}},
 		"xds":            map[string]any{"host": "kgateway.kgateway-system.svc", "port": 9977, "tls": map[string]any{"enabled": true, "caCert": "ca"}},
 		"istio":          map[string]any{"enabled": true},
 		"readinessProbe": map[string]any{"httpGet": map[string]any{"path": "/envoy-hc", "port": 8082}},
@@ -76,6 +77,7 @@ func renderFullBootstrap(t *testing.T) *envoybootstrapv3.Bootstrap {
 		DnsResolver:                       &kgateway.DnsResolver{UdpMaxQueries: new(int32(50))},
 		MaxDownstreamConnections:          new(int64(1000)),
 		EnableReadinessProbeProxyProtocol: new(true),
+		LogFormat:                         &kgateway.LogFormat{JSON: &runtime.RawExtension{Raw: []byte(`{"message":"%LOCAL_REPLY_BODY%"}`)}},
 	}}, Stats: &kgateway.StatsConfig{Matcher: &kgateway.StatsMatcher{
 		InclusionList: []shared.StringMatcher{{Prefix: new("cluster.")}},
 	}}}

@@ -32,28 +32,27 @@ func TestEnvoyDeploymentConfigChecksum(t *testing.T) {
 		require.FailNow(t, "no Deployment rendered")
 		return ""
 	}
-	withLogFormat := func(text string) map[string]any {
+	// The xDS host is written only into the bootstrap.
+	withXdsHost := func(host string) map[string]any {
 		return map[string]any{"gateway": map[string]any{
 			"name":             "gw",
 			"fullnameOverride": "gw",
 			"gatewayName":      "gw",
 			"image":            map[string]any{"registry": "cr.kgateway.dev", "repository": "envoy-wrapper", "tag": "test"},
-			"logFormat":        map[string]any{"text": text},
+			"xds":              map[string]any{"host": host, "port": 9977},
 		}}
 	}
 
-	base := checksum(withLogFormat("[%Y-%m-%d %T.%e][%l] %v"))
-	require.Equal(t, base, checksum(withLogFormat("[%Y-%m-%d %T.%e][%l] %v")),
+	base := checksum(withXdsHost("kgateway.kgateway-system.svc"))
+	require.Equal(t, base, checksum(withXdsHost("kgateway.kgateway-system.svc")),
 		"checksum should be stable for identical input")
-	require.NotEqual(t, base, checksum(withLogFormat("%v")),
+	require.NotEqual(t, base, checksum(withXdsHost("other.kgateway-system.svc")),
 		"checksum should change when the bootstrap changes")
 
 	// Envoy reloads the xDS CA live, so rotating it must not roll the pods.
 	withCA := func(caCert string) map[string]any {
-		vals := withLogFormat("%v")
-		vals["gateway"].(map[string]any)["xds"] = map[string]any{
-			"tls": map[string]any{"enabled": true, "caCert": caCert},
-		}
+		vals := withXdsHost("kgateway.kgateway-system.svc")
+		vals["gateway"].(map[string]any)["xds"].(map[string]any)["tls"] = map[string]any{"enabled": true, "caCert": caCert}
 		return vals
 	}
 	require.Equal(t, checksum(withCA("old-ca")), checksum(withCA("new-ca")),

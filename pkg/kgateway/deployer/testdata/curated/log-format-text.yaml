@@ -1,0 +1,7 @@
+# The log format the Helm template rendered for this logFormat, before the controller
+# built it. TestLogFormatMatchesTemplate compares the built partial to it.
+#
+#   text: '[%Y-%m-%d %T.%e][%l][%n] "%v" \ ''x'' # y: z'
+application_log_config:
+  log_format:
+    text_format: '[%Y-%m-%d %T.%e][%l][%n] "%v" \ ''x'' # y: z'
