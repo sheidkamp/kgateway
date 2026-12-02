@@ -54,6 +54,7 @@ var curatedFieldRegistry = []curatedField{
 	dnsResolverField,
 	maxDownstreamConnectionsField,
 	readinessProbeProxyProtocolField,
+	statsMatcherField,
 }
 
 // curatedFields returns the fields of registry that sources set, in registry order,

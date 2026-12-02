@@ -1,0 +1,15 @@
+# The stats matcher the Helm template rendered for this stats.matcher, before the
+# controller built it. TestStatsMatcherMatchesTemplate compares the built partial to it.
+#
+#   exclusionList:
+#   - prefix: http.
+#     ignoreCase: true
+#   - safeRegex: ^listener\..*
+stats_config:
+  stats_matcher:
+    exclusion_list:
+      patterns:
+      - prefix: http.
+        ignore_case: true
+      - safe_regex:
+          regex: ^listener\..*

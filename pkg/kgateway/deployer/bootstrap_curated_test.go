@@ -7,6 +7,7 @@ import (
 
 	envoybootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	envoylistenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	envoymetricsv3 "github.com/envoyproxy/go-control-plane/envoy/config/metrics/v3"
 	envoycaresv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/network/dns_resolver/cares/v3"
 	envoydownstreamconnsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/downstream_connections/v3"
 	"github.com/stretchr/testify/assert"
@@ -19,6 +20,7 @@ import (
 	"github.com/kgateway-dev/kgateway/v2/api/conditions"
 	apisettings "github.com/kgateway-dev/kgateway/v2/api/settings"
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
+	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/shared"
 	"github.com/kgateway-dev/kgateway/v2/pkg/deployer"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/bootstrapoverlay"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/wellknown"
@@ -900,4 +902,266 @@ static_resources:
 			assert.Contains(t, cond.Message, path)
 		})
 	}
+}
+
+// statsMatcherProxyConfig returns a spec.kube that sets stats.matcher to m.
+func statsMatcherProxyConfig(m *kgateway.StatsMatcher) *kgateway.KubernetesProxyConfig {
+	return &kgateway.KubernetesProxyConfig{Stats: &kgateway.StatsConfig{Matcher: m}}
+}
+
+// withStatsMatcher returns gwp with stats.matcher set to m, keeping any overlay.
+func withStatsMatcher(gwp *kgateway.GatewayParameters, m *kgateway.StatsMatcher) *kgateway.GatewayParameters {
+	if gwp.Spec.Kube == nil {
+		gwp.Spec.Kube = &kgateway.KubernetesProxyConfig{}
+	}
+	gwp.Spec.Kube.Stats = &kgateway.StatsConfig{Matcher: m}
+	return gwp
+}
+
+// inclusionPrefixes returns a stats matcher whose inclusion list has a prefix pattern
+// for each of prefixes.
+func inclusionPrefixes(prefixes ...string) *kgateway.StatsMatcher {
+	m := &kgateway.StatsMatcher{}
+	for _, p := range prefixes {
+		m.InclusionList = append(m.InclusionList, shared.StringMatcher{Prefix: new(p)})
+	}
+	return m
+}
+
+// statsPatterns returns the list bs's stats matcher sets, "inclusion" or "exclusion",
+// and its patterns, each written as kind=value with "/i" when it ignores case.
+func statsPatterns(bs *envoybootstrapv3.Bootstrap) (string, []string) {
+	sm := bs.GetStatsConfig().GetStatsMatcher()
+	list, patterns := "", sm.GetInclusionList().GetPatterns()
+	switch {
+	case sm.GetInclusionList() != nil:
+		list = "inclusion"
+	case sm.GetExclusionList() != nil:
+		list, patterns = "exclusion", sm.GetExclusionList().GetPatterns()
+	}
+	var out []string
+	for _, p := range patterns {
+		var s string
+		switch {
+		case p.GetExact() != "":
+			s = "exact=" + p.GetExact()
+		case p.GetPrefix() != "":
+			s = "prefix=" + p.GetPrefix()
+		case p.GetSuffix() != "":
+			s = "suffix=" + p.GetSuffix()
+		case p.GetContains() != "":
+			s = "contains=" + p.GetContains()
+		case p.GetSafeRegex() != nil:
+			s = "safeRegex=" + p.GetSafeRegex().GetRegex()
+		}
+		if p.GetIgnoreCase() {
+			s += "/i"
+		}
+		out = append(out, s)
+	}
+	return list, out
+}
+
+func TestBuildStatsMatcher(t *testing.T) {
+	tests := []struct {
+		name         string
+		matcher      *kgateway.StatsMatcher
+		wantList     string
+		wantPatterns []string
+	}{
+		{
+			name: "inclusion list, every match type",
+			matcher: &kgateway.StatsMatcher{InclusionList: []shared.StringMatcher{
+				{Exact: new("cluster.a.upstream_cx_total")},
+				{Prefix: new("http.")},
+				{Suffix: new(".pending")},
+				{Contains: new("CLUSTER"), IgnoreCase: new(true)},
+				{SafeRegex: new(`cluster\..*`)},
+			}},
+			wantList:     "inclusion",
+			wantPatterns: []string{"exact=cluster.a.upstream_cx_total", "prefix=http.", "suffix=.pending", "contains=CLUSTER/i", `safeRegex=cluster\..*`},
+		},
+		{
+			name:         "exclusion list",
+			matcher:      &kgateway.StatsMatcher{ExclusionList: []shared.StringMatcher{{Prefix: new("listener.")}}},
+			wantList:     "exclusion",
+			wantPatterns: []string{"prefix=listener."},
+		},
+		{
+			// The Helm template wrote patterns unquoted, so YAML read these as a bool, a
+			// number, a map and a string cut at the comment.
+			name: "values YAML would read as other types are used as written",
+			matcher: &kgateway.StatsMatcher{InclusionList: []shared.StringMatcher{
+				{Exact: new("true")},
+				{Exact: new("123")},
+				{Prefix: new("a: b")},
+				{Contains: new("foo # x")},
+			}},
+			wantList:     "inclusion",
+			wantPatterns: []string{"exact=true", "exact=123", "prefix=a: b", "contains=foo # x"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Build the partial.
+			partial, err := buildStatsMatcher(statsMatcherProxyConfig(tc.matcher), &envoybootstrapv3.Bootstrap{})
+			require.NoError(t, err)
+
+			// It sets only the stats matcher, with the patterns in order.
+			list, patterns := statsPatterns(partial)
+			assert.Equal(t, tc.wantList, list)
+			assert.Equal(t, tc.wantPatterns, patterns)
+			partial.StatsConfig.StatsMatcher = nil
+			assert.True(t, proto.Equal(&envoybootstrapv3.Bootstrap{StatsConfig: &envoymetricsv3.StatsConfig{}}, partial),
+				"the partial should set only stats_config.stats_matcher")
+		})
+	}
+
+	// Without patterns, it builds nothing.
+	for _, m := range []*kgateway.StatsMatcher{nil, {}, {InclusionList: []shared.StringMatcher{}}} {
+		partial, err := buildStatsMatcher(statsMatcherProxyConfig(m), &envoybootstrapv3.Bootstrap{})
+		require.NoError(t, err)
+		assert.Nil(t, partial)
+	}
+}
+
+// The built matcher is what the Helm template rendered for the same values, saved in
+// testdata before the template block was removed.
+func TestStatsMatcherMatchesTemplate(t *testing.T) {
+	tests := []struct {
+		fixture string
+		matcher *kgateway.StatsMatcher
+	}{
+		{
+			fixture: "stats-matcher-inclusion.yaml",
+			matcher: &kgateway.StatsMatcher{InclusionList: []shared.StringMatcher{
+				{Exact: new("cluster.my_service.upstream_cx_total")},
+				{Prefix: new("http.")},
+				{Suffix: new(".pending")},
+				{Contains: new("CLUSTER"), IgnoreCase: new(true)},
+				{SafeRegex: new(`cluster\..*\.upstream_cx.*`)},
+			}},
+		},
+		{
+			fixture: "stats-matcher-exclusion.yaml",
+			matcher: &kgateway.StatsMatcher{ExclusionList: []shared.StringMatcher{
+				{Prefix: new("http."), IgnoreCase: new(true)},
+				{SafeRegex: new(`^listener\..*`)},
+			}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.fixture, func(t *testing.T) {
+			// Parse what the template rendered.
+			raw, err := os.ReadFile("testdata/curated/" + tc.fixture)
+			require.NoError(t, err)
+			rendered, err := bootstrapoverlay.ParseBootstrap(raw)
+			require.NoError(t, err)
+
+			// Build the partial for the same values.
+			partial, err := buildStatsMatcher(statsMatcherProxyConfig(tc.matcher), &envoybootstrapv3.Bootstrap{})
+			require.NoError(t, err)
+
+			// They are equal.
+			assert.True(t, proto.Equal(rendered, partial), "built %v, rendered %v", partial, rendered)
+		})
+	}
+}
+
+func TestStatsMatcherField(t *testing.T) {
+	tests := []struct {
+		name          string
+		classParams   *kgateway.GatewayParameters
+		gatewayParams *kgateway.GatewayParameters
+		want          []string
+	}{
+		{
+			name:          "set by the Gateway's GatewayParameters",
+			gatewayParams: withStatsMatcher(gatewayParams(), inclusionPrefixes("gateway.")),
+			want:          []string{"prefix=gateway."},
+		},
+		{
+			name:        "set by the GatewayClass's GatewayParameters",
+			classParams: withStatsMatcher(emptyGatewayParameters(), inclusionPrefixes("class.")),
+			want:        []string{"prefix=class."},
+		},
+		{
+			name:          "set by both: the Gateway's matcher replaces the GatewayClass's",
+			classParams:   withStatsMatcher(emptyGatewayParameters(), inclusionPrefixes("class.")),
+			gatewayParams: withStatsMatcher(gatewayParams(), inclusionPrefixes("gateway.")),
+			want:          []string{"prefix=gateway."},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Render the Gateway with kgateway's curated fields.
+			objs, report, err := bootstrapTestCase{
+				classParams:   tc.classParams,
+				gatewayParams: tc.gatewayParams,
+			}.render(t)
+			require.NoError(t, err)
+
+			// The bootstrap has the matcher's patterns.
+			_, bs := renderedBootstrap(t, objs)
+			list, patterns := statsPatterns(bs)
+			assert.Equal(t, "inclusion", list)
+			assert.Equal(t, tc.want, patterns)
+
+			// The condition says the settings are applied.
+			cond := bootstrapCondition(t, report)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status)
+			assert.Equal(t, conditions.KgatewayReasonBootstrapApplied, cond.Reason)
+			assert.Equal(t, settingsApplied, cond.Message)
+		})
+	}
+}
+
+func TestStatsMatcherUnset(t *testing.T) {
+	// Render a Gateway whose GatewayParameters do not set stats.matcher.
+	objs, report, err := bootstrapTestCase{gatewayParams: gatewayParams()}.render(t)
+	require.NoError(t, err)
+
+	// The bootstrap has no stats_config, and does not go through the pipeline.
+	_, bs := renderedBootstrap(t, objs)
+	assert.Nil(t, bs.GetStatsConfig())
+	require.NotNil(t, report)
+	assert.Empty(t, report.Conditions)
+}
+
+func TestStatsMatcherNoMatchType(t *testing.T) {
+	// Render a Gateway whose stats.matcher has a pattern with no match type. The CRD
+	// does not allow it.
+	_, _, err := bootstrapTestCase{
+		gatewayParams: withStatsMatcher(gatewayParams(), &kgateway.StatsMatcher{
+			ExclusionList: []shared.StringMatcher{{Prefix: new("http.")}, {IgnoreCase: new(true)}},
+		}),
+	}.render(t)
+
+	// The value is reported as invalid, and the error names the field and the pattern.
+	overlayErr, ok := errors.AsType[*BootstrapOverlayError](err)
+	require.True(t, ok, "expected a *BootstrapOverlayError, got %v", err)
+	assert.Equal(t, conditions.KgatewayReasonBootstrapInvalidValue, overlayErr.Reason)
+	assert.EqualError(t, overlayErr, "spec.kube.stats.matcher in GatewayParameters default/gw-params: "+
+		"exclusionList[1] sets no match type; set one of exact, prefix, suffix, contains or safeRegex")
+}
+
+func TestStatsMatcherOverlay(t *testing.T) {
+	// Render a Gateway that sets stats.matcher and an overlay with its own inclusion
+	// patterns.
+	gwp := withOverlay(t, gatewayParams(), `{stats_config: {stats_matcher: {inclusion_list: {patterns: [{prefix: overlay.}]}}}}`)
+	objs, report, err := bootstrapTestCase{
+		gatewayParams: withStatsMatcher(gwp, inclusionPrefixes("curated.")),
+	}.render(t)
+	require.NoError(t, err)
+
+	// The overlay's patterns come before the built ones.
+	_, bs := renderedBootstrap(t, objs)
+	list, patterns := statsPatterns(bs)
+	assert.Equal(t, "inclusion", list)
+	assert.Equal(t, []string{"prefix=overlay.", "prefix=curated."}, patterns)
+
+	// The stats matcher has no named entries, so no managed path is reported.
+	cond := bootstrapCondition(t, report)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, conditions.KgatewayReasonBootstrapApplied, cond.Reason)
 }

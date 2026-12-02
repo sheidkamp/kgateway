@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
+	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/shared"
 	pkgdeployer "github.com/kgateway-dev/kgateway/v2/pkg/deployer"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/bootstrapoverlay"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/helm"
@@ -42,6 +43,7 @@ func TestGeneratedBootstrapParses(t *testing.T) {
 	require.NotNil(t, bs.GetTypedDnsResolverConfig(), "dnsResolver should render")
 	require.NotEmpty(t, bs.GetOverloadManager().GetResourceMonitors(), "maxDownstreamConnections should be merged")
 	require.NotEmpty(t, readinessListener(t, bs).GetListenerFilters(), "enableReadinessProbeProxyProtocol should be merged")
+	require.NotNil(t, bs.GetStatsConfig().GetStatsMatcher(), "stats.matcher should be merged")
 	require.Len(t, bs.GetStaticResources().GetListeners(), 2, "stats should render prometheus_listener")
 }
 
@@ -66,7 +68,7 @@ func renderFullBootstrap(t *testing.T) *envoybootstrapv3.Bootstrap {
 		"xds":            map[string]any{"host": "kgateway.kgateway-system.svc", "port": 9977, "tls": map[string]any{"enabled": true, "caCert": "ca"}},
 		"istio":          map[string]any{"enabled": true},
 		"readinessProbe": map[string]any{"httpGet": map[string]any{"path": "/envoy-hc", "port": 8082}},
-		"stats":          map[string]any{"enabled": true, "enableStatsRoute": true, "matcher": map[string]any{"inclusionList": []any{map[string]any{"prefix": "cluster."}}}},
+		"stats":          map[string]any{"enabled": true, "enableStatsRoute": true},
 	})
 
 	// Merge in the curated fields, built as the controller builds them.
@@ -74,6 +76,8 @@ func renderFullBootstrap(t *testing.T) *envoybootstrapv3.Bootstrap {
 		DnsResolver:                       &kgateway.DnsResolver{UdpMaxQueries: new(int32(50))},
 		MaxDownstreamConnections:          new(int64(1000)),
 		EnableReadinessProbeProxyProtocol: new(true),
+	}}, Stats: &kgateway.StatsConfig{Matcher: &kgateway.StatsMatcher{
+		InclusionList: []shared.StringMatcher{{Prefix: new("cluster.")}},
 	}}}
 	curated, err := curatedFields(curatedFieldRegistry, []CuratedParametersSource{{ProxyConfig: cfg}}, func() (*kgateway.KubernetesProxyConfig, error) {
 		return cfg, nil
