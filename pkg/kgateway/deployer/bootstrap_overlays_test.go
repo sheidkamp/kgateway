@@ -55,6 +55,8 @@ type bootstrapTestCase struct {
 	managedPaths apisettings.BootstrapOverlayManagedPathsMode
 	// override builds the override HelmValuesGenerator from kgateway's own; nil for none.
 	override func(kgatewayValues deployer.HelmValuesGenerator) deployer.HelmValuesGenerator
+	// xdsCACertPath enables xDS TLS with the CA in this file; empty leaves it off.
+	xdsCACertPath string
 }
 
 // render renders the Gateway's objects through the full deployer, including post-processing.
@@ -93,6 +95,10 @@ func (tc bootstrapTestCase) render(t *testing.T) ([]client.Object, *deployer.Pos
 	inputs := defaultInputs(t, gwc, gw)
 	inputs.BootstrapValidator = tc.validator
 	inputs.BootstrapOverlayManagedPaths = tc.managedPaths
+	if tc.xdsCACertPath != "" {
+		inputs.ControlPlane.XdsTLS = true
+		inputs.ControlPlane.XdsTlsCaPath = tc.xdsCACertPath
+	}
 	gwp := NewGatewayParameters(fakeClient, inputs)
 	if tc.override != nil {
 		gwp.WithHelmValuesGeneratorOverride(tc.override(gwp.kgwParameters))

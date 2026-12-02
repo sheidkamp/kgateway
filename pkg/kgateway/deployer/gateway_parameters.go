@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -71,10 +72,13 @@ type kgatewayParameters struct {
 	// configMapClient is the informer copy of the generated bootstrap ConfigMaps, read
 	// first for the bootstrap revisions in use.
 	configMapClient kclient.Client[*corev1.ConfigMap]
-	// getConfigMap reads a ConfigMap from the API server, for when the informer copy
-	// lacks a bootstrap revision in use.
+	// getConfigMap reads a ConfigMap from the API server. It is used when the informer
+	// copy lacks a bootstrap revision in use, and to read managedFields, which the
+	// informer drops.
 	getConfigMap func(ctx context.Context, namespace, name string) (*corev1.ConfigMap, error)
-	inputs       *deployer.Inputs
+	// applyConfigMap applies cfg with forced server-side apply as fieldManager.
+	applyConfigMap func(ctx context.Context, namespace string, cfg *corev1ac.ConfigMapApplyConfiguration, fieldManager string) error
+	inputs         *deployer.Inputs
 }
 
 func (gp *GatewayParameters) WithHelmValuesGeneratorOverride(generator deployer.HelmValuesGenerator) *GatewayParameters {
@@ -488,6 +492,10 @@ func newkgatewayParameters(cli apiclient.Client, inputs *deployer.Inputs) *kgate
 		configMapClient: kclient.NewFiltered[*corev1.ConfigMap](cli, kclient.Filter{ObjectFilter: cli.ObjectFilter()}),
 		getConfigMap: func(ctx context.Context, namespace, name string) (*corev1.ConfigMap, error) {
 			return cli.Kube().CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+		},
+		applyConfigMap: func(ctx context.Context, namespace string, cfg *corev1ac.ConfigMapApplyConfiguration, fieldManager string) error {
+			_, err := cli.Kube().CoreV1().ConfigMaps(namespace).Apply(ctx, cfg, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+			return err
 		},
 		inputs: inputs,
 	}

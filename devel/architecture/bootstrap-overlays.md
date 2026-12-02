@@ -438,10 +438,11 @@ with no ports. It is skipped when the proxy does not mount the generated
 
 ### Failure handling in the reconciler
 
-On every failure path, **none of the Gateway's objects are applied**, so a running
-proxy keeps its last good bootstrap. The generated `ConfigMap` is one of those
-objects, so when xDS TLS is enabled, a rotated `ca.crt` does not reach a failing
-Gateway's proxy until the failure clears.
+When `GetObjsToDeployWithReport` returns an error, **none of the Gateway's objects are
+applied**, so a running proxy keeps its last good bootstrap. The one exception is a
+replaced xDS CA, which the diagram leaves out (see
+[Writing a replaced xDS CA](#writing-a-replaced-xds-ca)). A `DeployObjsWithSource`
+failure can leave the objects before the failed one applied. The reconcile is retried.
 
 ```mermaid
 flowchart TB
@@ -471,6 +472,25 @@ flowchart TB
 The held-back image comes from `HeldBackProxyImage` in
 [`proxy_image.go`](../../pkg/kgateway/deployer/proxy_image.go), which compares the
 proxy container image in the live `Deployment` with the one the deployer rendered.
+
+### Writing a replaced xDS CA
+
+With xDS TLS enabled, the proxy verifies the controller with `ca.crt` from the
+generated `ConfigMap`. The proxy reloads that file, and the pod-template checksum
+covers only `envoy.yaml`, so a new `ca.crt` reaches a running proxy without a restart.
+
+A serving certificate change queues every Gateway. When `Reconcile` does not deploy a
+Gateway's objects, it calls `GatewayParameters.WriteXdsCACert` in
+[`tls.go`](../../pkg/kgateway/deployer/tls.go). That call writes the current CA to
+the Gateway's existing `ConfigMap` when the `ConfigMap` holds a different one.
+
+- It reads the CA file itself, because rendering may have failed. An override
+  `HelmValuesGenerator` must render the CA from the same file.
+- It writes nothing for a new Gateway, which has no `ConfigMap`.
+- It applies every field the deployer's field manager owns, with the new `ca.crt`,
+  because an apply removes the fields its manager owns but leaves out. A merge patch
+  would give `ca.crt` a separate manager entry. A later apply with xDS TLS off would
+  then leave `ca.crt` in place.
 
 ## Merge engine: `pkg/kgateway/bootstrapoverlay`
 

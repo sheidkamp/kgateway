@@ -394,15 +394,18 @@ on, often a security-response override.
   does not reach these proxies until the overlay is fixed. The condition message and
   an event name the held-back image (see Reporting).
 
-The fallback also holds back the generated `ConfigMap`'s `ca.crt`. With xDS TLS
-enabled, if the CA is replaced while a Gateway is in the fallback, that Gateway's
-proxies cannot verify the controller on their next connection, and serve their
-last configuration until the overlay is fixed. Writing only `ca.crt` during the
-fallback is a possible follow-up.
+The deployer applies none of the Gateway's objects, with one exception: the xDS CA.
+With xDS TLS enabled, the proxy verifies the controller with `ca.crt` from the
+generated `ConfigMap`. If the CA is replaced while a Gateway is in the fallback, the
+controller writes only the new `ca.crt` to the Gateway's existing `ConfigMap`. The
+`ConfigMap`'s other keys and the Gateway's other objects stay as they are. No pod
+restarts: the pod-template checksum does not cover `ca.crt`, and the proxy reloads
+the mounted file. A new Gateway has no `ConfigMap`, so nothing is written for it.
 
 A failure the controller expects to clear, such as Envoy timing out while
 validating, is retried. A failure that only a change to the overlay or the
-controller fixes is not.
+controller fixes is not. A failed `ca.crt` write is always retried, whatever kind of
+failure held back the objects.
 
 **Rolling back** the controller to a release without `overlay` removes every overlay
 from the proxies, because that controller does not read the field. The release
