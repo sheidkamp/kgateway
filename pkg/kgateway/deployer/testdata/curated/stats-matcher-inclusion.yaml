@@ -1,0 +1,21 @@
+# The stats matcher the Helm template rendered for this stats.matcher, before the
+# controller built it. TestStatsMatcherMatchesTemplate compares the built partial to it.
+#
+#   inclusionList:
+#   - exact: cluster.my_service.upstream_cx_total
+#   - prefix: http.
+#   - suffix: .pending
+#   - contains: CLUSTER
+#     ignoreCase: true
+#   - safeRegex: cluster\..*\.upstream_cx.*
+stats_config:
+  stats_matcher:
+    inclusion_list:
+      patterns:
+      - exact: cluster.my_service.upstream_cx_total
+      - prefix: http.
+      - suffix: .pending
+      - contains: CLUSTER
+        ignore_case: true
+      - safe_regex:
+          regex: cluster\..*\.upstream_cx.*

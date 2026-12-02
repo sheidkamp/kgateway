@@ -2,20 +2,25 @@ package deployer
 
 import (
 	"errors"
+	"fmt"
 
 	envoybootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	envoycorev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	envoylistenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	envoymetricsv3 "github.com/envoyproxy/go-control-plane/envoy/config/metrics/v3"
 	envoyoverloadv3 "github.com/envoyproxy/go-control-plane/envoy/config/overload/v3"
 	envoyproxyprotocolv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/proxy_protocol/v3"
 	envoycaresv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/network/dns_resolver/cares/v3"
 	envoydownstreamconnsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/resource_monitors/downstream_connections/v3"
+	envoymatcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"k8s.io/utils/ptr"
 
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
+	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/shared"
+	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/bootstrapoverlay"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/utils"
 )
 
@@ -159,4 +164,58 @@ func buildReadinessProbeProxyProtocol(merged *kgateway.KubernetesProxyConfig, ba
 			Listeners: []*envoylistenerv3.Listener{listener},
 		},
 	}, nil
+}
+
+// statsMatcherField builds stats.matcher as the bootstrap's stats_config.stats_matcher.
+var statsMatcherField = curatedField{
+	path: "spec.kube.stats.matcher",
+	isSet: func(kube *kgateway.KubernetesProxyConfig) bool {
+		return kube.GetStats().GetMatcher() != nil
+	},
+	build: buildStatsMatcher,
+}
+
+// buildStatsMatcher returns a partial bootstrap with the stats matcher: an inclusion
+// list when inclusionList has patterns, or else an exclusion list when exclusionList
+// has patterns. Each pattern is used as written. It returns nil when neither list has
+// patterns.
+func buildStatsMatcher(merged *kgateway.KubernetesProxyConfig, _ *envoybootstrapv3.Bootstrap) (*envoybootstrapv3.Bootstrap, error) {
+	// Build the list that has patterns.
+	m := merged.GetStats().GetMatcher()
+	sm := &envoymetricsv3.StatsMatcher{}
+	switch {
+	case len(m.GetInclusionList()) > 0:
+		patterns, err := statsMatcherPatterns("inclusionList", m.GetInclusionList())
+		if err != nil {
+			return nil, err
+		}
+		sm.StatsMatcher = &envoymetricsv3.StatsMatcher_InclusionList{InclusionList: &envoymatcherv3.ListStringMatcher{Patterns: patterns}}
+	case len(m.GetExclusionList()) > 0:
+		patterns, err := statsMatcherPatterns("exclusionList", m.GetExclusionList())
+		if err != nil {
+			return nil, err
+		}
+		sm.StatsMatcher = &envoymetricsv3.StatsMatcher_ExclusionList{ExclusionList: &envoymatcherv3.ListStringMatcher{Patterns: patterns}}
+	default:
+		return nil, nil
+	}
+
+	// Set it as the bootstrap's stats matcher.
+	return &envoybootstrapv3.Bootstrap{
+		StatsConfig: &envoymetricsv3.StatsConfig{StatsMatcher: sm},
+	}, nil
+}
+
+// statsMatcherPatterns converts the patterns of the list named list to Envoy's string
+// matchers.
+func statsMatcherPatterns(list string, matchers []shared.StringMatcher) ([]*envoymatcherv3.StringMatcher, error) {
+	patterns := make([]*envoymatcherv3.StringMatcher, 0, len(matchers))
+	for i, m := range matchers {
+		p := utils.ToEnvoyStringMatcher(m)
+		if p == nil {
+			return nil, bootstrapoverlay.InvalidValue(fmt.Errorf("%s[%d] sets no match type; set one of exact, prefix, suffix, contains or safeRegex", list, i))
+		}
+		patterns = append(patterns, p)
+	}
+	return patterns, nil
 }
