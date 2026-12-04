@@ -34,6 +34,7 @@ const (
 	HealthCheckPath    = "healthcheck"
 	LoggingPath        = "logging"
 	ServerInfoPath     = "server_info"
+	CertsPath          = "certs"
 )
 
 // DumpOptions should have flags for any kind of underlying optional
@@ -306,6 +307,24 @@ func (c *Client) GetServerInfo(ctx context.Context) (*adminv3.ServerInfo, error)
 	}
 
 	return &serverInfo, nil
+}
+
+// GetCertificates returns the certificates of the TLS contexts the proxy has loaded, from
+// the certs endpoint.
+func (c *Client) GetCertificates(ctx context.Context) (*adminv3.Certificates, error) {
+	var (
+		certs       adminv3.Certificates
+		outLocation threadsafe.Buffer
+	)
+
+	err := c.RequestPathCmd(ctx, CertsPath).WithStdout(&outLocation).Run().Cause()
+	if err != nil {
+		return nil, err
+	}
+	if err = protoutils.UnmarshalAllowUnknown(&outLocation, &certs); err != nil {
+		return nil, err
+	}
+	return &certs, nil
 }
 
 // GetSingleListenerFromDynamicListeners queries for a single, active dynamic listener in the envoy config dump
