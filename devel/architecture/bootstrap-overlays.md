@@ -903,7 +903,7 @@ overlays depends on the interfaces the override implements:
 | KRT | [`validation_bootstraps_test.go`](../../pkg/krtcollections/validation_bootstraps_test.go), [`uniqueclients_test.go`](../../pkg/krtcollections/uniqueclients_test.go), `TestHarnessGatewayValidationInputsEquals` in [`equality_harness_test.go`](../../pkg/pluginsdk/ir/equality_harness_test.go) |
 | Translator | [`gateway_validator_test.go`](../../pkg/kgateway/translator/irtranslator/gateway_validator_test.go) (real Envoy, with bootstraps that raise and lower the RE2 program-size limit), [`validate/gateway_test.go`](../../pkg/kgateway/validate/gateway_test.go), `TestBootstrapReservedPort*` in [`listener/validation_test.go`](../../pkg/kgateway/translator/listener/validation_test.go), goldens under `pkg/kgateway/translator/gateway/testutils/{inputs,outputs}/bootstrap-validation/` |
 | Publish gate | [`bootstrap_coverage_test.go`](../../pkg/kgateway/proxy_syncer/bootstrap_coverage_test.go) |
-| E2E | [`test/e2e/features/bootstrapoverlays`](../../test/e2e/features/bootstrapoverlays/suite.go): `TestOverlayApplied`, `TestManagedPathOverridden`, `TestFragmentFeatureFlag`, `TestStaticNamePrefix` |
+| E2E | [`test/e2e/features/bootstrapoverlays`](../../test/e2e/features/bootstrapoverlays/suite.go): `TestOverlayApplied`, `TestManagedPathOverridden`, `TestFragmentFeatureFlag`, `TestStaticNamePrefix`. [`test/e2e/features/tls`](../../test/e2e/features/tls/suite.go): `TestXdsCAReplacedWhileOverlayRejected` |
 
 ## Suggested reading order
 
