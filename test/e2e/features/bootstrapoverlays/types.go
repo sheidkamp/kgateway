@@ -44,5 +44,8 @@ var (
 		"TestStaticNamePrefix": {
 			Manifests: []string{paramsOverlayManifest, gatewayManifest},
 		},
+		"TestCuratedFieldRejected": {
+			Manifests: []string{paramsNoneManifest, gatewayManifest},
+		},
 	}
 )
