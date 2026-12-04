@@ -1,0 +1,15 @@
+# Replaces the xds-ca HTTPRoute from xds-ca-gateway.yaml with one that uses a new
+# hostname.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: xds-ca
+spec:
+  parentRefs:
+    - name: xds-ca
+  hostnames:
+    - "xds-ca-after-restart.example.com"
+  rules:
+    - backendRefs:
+        - name: httpbin
+          port: 8000

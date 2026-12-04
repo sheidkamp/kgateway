@@ -1,0 +1,48 @@
+# A Gateway with a bootstrap overlay that applies, and a route to httpbin. The test
+# replaces the overlay with one the controller rejects. The listener uses port 8081
+# because the suite's base Gateway uses 8080.
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: GatewayParameters
+metadata:
+  name: xds-ca
+spec:
+  kube:
+    envoyContainer:
+      bootstrap:
+        overlay:
+          mergeStrategy: StructuredMerge
+          value:
+            stats_flush_interval: 7s
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: xds-ca
+spec:
+  gatewayClassName: kgateway
+  infrastructure:
+    parametersRef:
+      group: gateway.kgateway.dev
+      kind: GatewayParameters
+      name: xds-ca
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 8081
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: xds-ca
+spec:
+  parentRefs:
+    - name: xds-ca
+  hostnames:
+    - "xds-ca.example.com"
+  rules:
+    - backendRefs:
+        - name: httpbin
+          port: 8000

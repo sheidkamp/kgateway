@@ -1,0 +1,14 @@
+# Replaces the xds-ca GatewayParameters from xds-ca-gateway.yaml. The overlay sets
+# layerd_runtime, a field the bootstrap does not have, so the controller rejects it.
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: GatewayParameters
+metadata:
+  name: xds-ca
+spec:
+  kube:
+    envoyContainer:
+      bootstrap:
+        overlay:
+          mergeStrategy: StructuredMerge
+          value:
+            layerd_runtime: {}
