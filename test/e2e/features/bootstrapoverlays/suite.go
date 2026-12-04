@@ -15,6 +15,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -228,6 +229,39 @@ func (s *testingSuite) TestStaticNamePrefix() {
 		g.Expect(names).To(gomega.ContainElement("user_e2e_static_cluster"))
 	})
 	gw.Send(s.T(), &matchers.HttpResponse{StatusCode: http.StatusOK}, request...)
+}
+
+// TestCuratedFieldRejected checks that a logFormat Envoy rejects is held back, leaving
+// the proxy as it was, and that the fixed value rolls out. The Gateway has no overlay,
+// so logFormat alone puts it through validation.
+func (s *testingSuite) TestCuratedFieldRejected() {
+	// Wait for the proxy to run, and record its bootstrap checksum.
+	s.eventuallyRolledOut()
+	oldChecksum := s.podTemplateChecksum()
+	setLogFormat := func(json string) {
+		s.patchGatewayParameters(func(gwp *kgateway.GatewayParameters) {
+			gwp.Spec.Kube.EnvoyContainer.Bootstrap.LogFormat = &kgateway.LogFormat{
+				JSON: &runtime.RawExtension{Raw: []byte(json)},
+			}
+		})
+	}
+
+	// Set a JSON log format with %v, which Envoy rejects in a JSON format. The
+	// controller reports it and does not roll the pods.
+	setLogFormat(`{"message": "%v"}`)
+	s.eventuallyBootstrapApplied(metav1.ConditionFalse, conditions.KgatewayReasonBootstrapValidationFailed)
+	s.Require().Equal(oldChecksum, s.podTemplateChecksum(), "a rejected logFormat should not roll the pods")
+
+	// Fix the value. It applies, the pods roll, and the proxy runs the new format.
+	setLogFormat(`{"message": "%j", "e2e": "curated"}`)
+	s.eventuallyBootstrapAppliedMessage(metav1.ConditionTrue, conditions.KgatewayReasonBootstrapApplied,
+		"The bootstrap settings in the Gateway's parameters are applied.")
+	s.eventuallyChecksumChangedFrom(oldChecksum)
+	s.eventuallyRolledOut()
+	s.eventuallyProxyBootstrap(func(g gomega.Gomega, bs *envoybootstrapv3.Bootstrap) {
+		fields := bs.GetApplicationLogConfig().GetLogFormat().GetJsonFormat().GetFields()
+		g.Expect(fields).To(gomega.HaveKey("e2e"), "the proxy should run the fixed log format")
+	})
 }
 
 // eventuallyBootstrapAppliedMessage waits for the Gateway's

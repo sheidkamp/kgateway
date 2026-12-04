@@ -375,6 +375,12 @@ type EnvoyBootstrap struct {
 	// Envoy application log format. Does *not* affect access logs. Can be JSON or custom text format.
 	// Defaults to text with default format string as defined in Envoy documentation.
 	// See https://www.envoyproxy.io/docs/envoy/latest/operations/cli#cmdoption-log-format for format flag options.
+	//
+	// When this field is set, kgateway validates it with Envoy before rolling it out, and
+	// reports the result in the Gateway's kgateway.dev/BootstrapApplied condition. While
+	// the condition is False for any reason other than BootstrapNotMounted, neither this
+	// value nor other changes to the GatewayParameters are rolled out.
+	//
 	// +optional
 	LogFormat *LogFormat `json:"logFormat,omitempty"`
 
@@ -411,6 +417,12 @@ type EnvoyBootstrap struct {
 	// See https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/network/dns_resolver/cares/v3/cares_dns_resolver.proto
 	// for more information.
 	//
+	// When udpMaxQueries is set, kgateway validates the resolver with Envoy before rolling
+	// it out, and reports the result in the Gateway's kgateway.dev/BootstrapApplied
+	// condition. While the condition is False for any reason other than
+	// BootstrapNotMounted, neither this value nor other changes to the GatewayParameters
+	// are rolled out.
+	//
 	// +optional
 	DnsResolver *DnsResolver `json:"dnsResolver,omitempty"`
 
@@ -423,6 +435,11 @@ type EnvoyBootstrap struct {
 	// (`service.beta.kubernetes.io/aws-load-balancer-proxy-protocol: "*"`).
 	// Defaults to false.
 	//
+	// When this field is set, kgateway validates it with Envoy before rolling it out, and
+	// reports the result in the Gateway's kgateway.dev/BootstrapApplied condition. While
+	// the condition is False for any reason other than BootstrapNotMounted, neither this
+	// value nor other changes to the GatewayParameters are rolled out.
+	//
 	// +optional
 	EnableReadinessProbeProxyProtocol *bool `json:"enableReadinessProbeProxyProtocol,omitempty"`
 
@@ -430,6 +447,11 @@ type EnvoyBootstrap struct {
 	// This is bootstrap configuration, so changing it restarts the proxy.
 	//
 	// Must be at most 9007199254740991 (2^53-1).
+	//
+	// When this field is set, kgateway validates it with Envoy before rolling it out, and
+	// reports the result in the Gateway's kgateway.dev/BootstrapApplied condition. While
+	// the condition is False for any reason other than BootstrapNotMounted, neither this
+	// value nor other changes to the GatewayParameters are rolled out.
 	//
 	// +optional
 	// +kubebuilder:validation:Minimum=1
@@ -830,6 +852,11 @@ type StatsConfig struct {
 	// Matcher configures inclusion or exclusion lists for Envoy stats.
 	// Only one of inclusionList or exclusionList may be set.
 	// If unset, Envoy's default stats emission behavior applies.
+	//
+	// When this field is set, kgateway validates it with Envoy before rolling it out, and
+	// reports the result in the Gateway's kgateway.dev/BootstrapApplied condition. While
+	// the condition is False for any reason other than BootstrapNotMounted, neither this
+	// value nor other changes to the GatewayParameters are rolled out.
 	//
 	// +optional
 	Matcher *StatsMatcher `json:"matcher,omitempty"`
