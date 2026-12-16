@@ -490,10 +490,11 @@ with no ports. It is skipped when the proxy does not mount the generated
 
 ### Failure handling in the reconciler
 
-On every failure path, **none of the Gateway's objects are applied**, so a running
-proxy keeps its last good bootstrap. The generated `ConfigMap` is one of those
-objects, so when xDS TLS is enabled, a rotated `ca.crt` does not reach a failing
-Gateway's proxy until the failure clears.
+When `GetObjsToDeployWithReport` returns an error, **none of the Gateway's objects are
+applied**, so a running proxy keeps its last good bootstrap. The one exception is a
+replaced xDS CA, which the diagram leaves out (see
+[Writing a replaced xDS CA](#writing-a-replaced-xds-ca)). A `DeployObjsWithSource`
+failure can leave the objects before the failed one applied. The reconcile is retried.
 
 ```mermaid
 flowchart TB
@@ -521,6 +522,33 @@ flowchart TB
 The held-back image comes from `HeldBackProxyImage` in
 [`proxy_image.go`](../../pkg/kgateway/deployer/proxy_image.go), which compares the
 proxy container image in the live `Deployment` with the one the deployer rendered.
+
+### Writing a replaced xDS CA
+
+With xDS TLS enabled, the proxy verifies the controller with `ca.crt` from the
+generated `ConfigMap`. The proxy reloads that file, and the pod-template checksum
+covers only `envoy.yaml`, so a new `ca.crt` reaches a running proxy without a restart.
+
+A serving certificate change queues every Gateway. When `Reconcile` does not deploy a
+Gateway's objects, it calls `GatewayParameters.WriteXdsCACert` in
+[`tls.go`](../../pkg/kgateway/deployer/tls.go). That call writes the current CA to
+the Gateway's existing `ConfigMap` when the `ConfigMap` holds a different one.
+
+When the write fails, `Reconcile` adds the failure to the error it returns, so the
+reconcile is retried. This includes the exits that the diagram above shows as
+`return nil`.
+
+- It reads the CA file itself, because rendering may have failed. An override
+  `HelmValuesGenerator` must render the CA from the same file.
+- For the same reason, it does not take the `ConfigMap`'s name from rendered objects.
+  It uses the name the chart gives the `ConfigMap`: the Gateway's name, passed through
+  `kubeutils.SafeGatewayLabelValue`. An override `HelmValuesGenerator` must keep that
+  name.
+- It writes nothing for a new Gateway, which has no `ConfigMap`.
+- It applies every field the deployer's field manager owns, with the new `ca.crt`,
+  because an apply removes the fields its manager owns but leaves out. A merge patch
+  would give `ca.crt` a separate manager entry. A later apply with xDS TLS off would
+  then leave `ca.crt` in place.
 
 ## Merge engine: `pkg/kgateway/bootstrapoverlay`
 
@@ -868,14 +896,14 @@ overlays depends on the interfaces the override implements:
 | Area | Tests |
 |---|---|
 | Merge engine | [`apply_test.go`](../../pkg/kgateway/bootstrapoverlay/apply_test.go), [`parse_test.go`](../../pkg/kgateway/bootstrapoverlay/parse_test.go), [`validation_test.go`](../../pkg/kgateway/bootstrapoverlay/validation_test.go) |
-| Deployer | [`bootstrap_overlays_test.go`](../../pkg/kgateway/deployer/bootstrap_overlays_test.go) (revisions, pruning, size limit, ports, mount check, condition, metric), [`bootstrap_parse_test.go`](../../pkg/kgateway/deployer/bootstrap_parse_test.go), and the deployer goldens in [`test/deployer/testdata`](../../test/deployer/testdata) |
-| Reconciler | [`controller_test.go`](../../pkg/kgateway/controller/controller_test.go) |
+| Deployer | [`bootstrap_overlays_test.go`](../../pkg/kgateway/deployer/bootstrap_overlays_test.go) (revisions, pruning, size limit, ports, mount check, condition, metric), [`bootstrap_parse_test.go`](../../pkg/kgateway/deployer/bootstrap_parse_test.go), [`tls_test.go`](../../pkg/kgateway/deployer/tls_test.go) (writing a replaced xDS CA), and the deployer goldens in [`test/deployer/testdata`](../../test/deployer/testdata) |
+| Reconciler | [`controller_test.go`](../../pkg/kgateway/controller/controller_test.go), [`xds_ca_test.go`](../../pkg/kgateway/controller/xds_ca_test.go) (a replaced xDS CA for a Gateway whose objects are not deployed, the retry of a failed write) |
 | Envoy validation | `pkg/validator` tests |
 | envoyinit | [`run_test.go`](../../pkg/envoyinit/run_test.go) (the wait for the `INPUT_CONF` file, the `SYSTEM_CA_CERT` secret) |
 | KRT | [`validation_bootstraps_test.go`](../../pkg/krtcollections/validation_bootstraps_test.go), [`uniqueclients_test.go`](../../pkg/krtcollections/uniqueclients_test.go), `TestHarnessGatewayValidationInputsEquals` in [`equality_harness_test.go`](../../pkg/pluginsdk/ir/equality_harness_test.go) |
 | Translator | [`gateway_validator_test.go`](../../pkg/kgateway/translator/irtranslator/gateway_validator_test.go) (real Envoy, with bootstraps that raise and lower the RE2 program-size limit), [`validate/gateway_test.go`](../../pkg/kgateway/validate/gateway_test.go), `TestBootstrapReservedPort*` in [`listener/validation_test.go`](../../pkg/kgateway/translator/listener/validation_test.go), goldens under `pkg/kgateway/translator/gateway/testutils/{inputs,outputs}/bootstrap-validation/` |
 | Publish gate | [`bootstrap_coverage_test.go`](../../pkg/kgateway/proxy_syncer/bootstrap_coverage_test.go) |
-| E2E | [`test/e2e/features/bootstrapoverlays`](../../test/e2e/features/bootstrapoverlays/suite.go): `TestOverlayApplied`, `TestManagedPathOverridden`, `TestFragmentFeatureFlag`, `TestStaticNamePrefix` |
+| E2E | [`test/e2e/features/bootstrapoverlays`](../../test/e2e/features/bootstrapoverlays/suite.go): `TestOverlayApplied`, `TestManagedPathOverridden`, `TestFragmentFeatureFlag`, `TestStaticNamePrefix`. [`test/e2e/features/tls`](../../test/e2e/features/tls/suite.go): `TestXdsCAReplacedWhileOverlayRejected` |
 
 ## Suggested reading order
 

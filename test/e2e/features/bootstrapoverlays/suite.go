@@ -235,13 +235,8 @@ func (s *testingSuite) gateway() *common.Gateway {
 // eventuallyBootstrapApplied waits for the Gateway's
 // kgateway.dev/BootstrapApplied condition to be True with reason.
 func (s *testingSuite) eventuallyBootstrapApplied(reason string) {
-	s.TestInstallation.AssertionsT(s.T()).EventuallyGatewayStatus(s.Ctx, proxyObjectMeta.Name, proxyObjectMeta.Namespace,
-		gwv1.GatewayStatus{Conditions: []metav1.Condition{{
-			Type:   conditions.KgatewayConditionBootstrapApplied,
-			Status: metav1.ConditionTrue,
-			Reason: reason,
-		}}},
-		statusTimeout, pollInterval)
+	s.TestInstallation.AssertionsT(s.T()).EventuallyGatewayBootstrapApplied(s.Ctx,
+		proxyObjectMeta.Name, proxyObjectMeta.Namespace, metav1.ConditionTrue, reason, statusTimeout, pollInterval)
 }
 
 // eventuallyRolledOut waits until no old proxy pod remains, and every proxy pod is

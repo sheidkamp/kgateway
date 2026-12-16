@@ -18,6 +18,7 @@ import (
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gwv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
+	"github.com/kgateway-dev/kgateway/v2/api/conditions"
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/wellknown"
 	"github.com/kgateway-dev/kgateway/v2/test/gomega/matchers"
@@ -154,6 +155,26 @@ func (p *Provider) EventuallyGatewayListenerAttachedRoutes(
 		}
 		g.Expect(found).To(gomega.BeTrue(), fmt.Sprintf("listener %s not found in Gateway %s/%s", listener, gatewayNamespace, gatewayName))
 	}, currentTimeout, pollingInterval).Should(gomega.Succeed())
+}
+
+// EventuallyGatewayBootstrapApplied asserts that eventually the Gateway's
+// kgateway.dev/BootstrapApplied condition has status and reason.
+func (p *Provider) EventuallyGatewayBootstrapApplied(
+	ctx context.Context,
+	name string,
+	namespace string,
+	status metav1.ConditionStatus,
+	reason string,
+	timeout ...time.Duration,
+) {
+	p.t.Helper()
+	p.EventuallyGatewayStatus(ctx, name, namespace,
+		gwv1.GatewayStatus{Conditions: []metav1.Condition{{
+			Type:   conditions.KgatewayConditionBootstrapApplied,
+			Status: status,
+			Reason: reason,
+		}}},
+		timeout...)
 }
 
 func (p *Provider) EventuallyGatewayStatus(
