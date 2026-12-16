@@ -3158,6 +3158,17 @@ func TestBasic(t *testing.T) {
 		})
 	})
 
+	t.Run("Backend Config Policy with system ca TLS checks dynamic forward proxy backends against the request host", func(t *testing.T) {
+		test(t, translatorTestCase{
+			inputFiles: []string{"backendconfigpolicy/tls-system-ca-dfp.yaml"},
+			outputFile: "backendconfigpolicy/tls-system-ca-dfp.yaml",
+			gwNN: types.NamespacedName{
+				Namespace: "default",
+				Name:      "example-gateway",
+			},
+		})
+	})
+
 	t.Run("Backend Config Policy with system ca TLS in strict mode", func(t *testing.T) {
 		test(t, translatorTestCase{
 			inputFiles: []string{"backendconfigpolicy/tls-system-ca.yaml"},
@@ -4819,6 +4830,89 @@ func TestValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRouteTable(t *testing.T) {
+	test := func(t *testing.T, mode apisettings.RouteTableMode, inputFile, outputFile string, settingOpts ...translatortest.SettingsOpts) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		dir := fsutils.MustGetThisDir()
+
+		// Reuse the delegation fixtures and their Gateway.
+		inputFiles := []string{
+			filepath.Join(dir, "testutils/inputs/delegation/common.yaml"),
+			filepath.Join(dir, "testutils/inputs", inputFile),
+		}
+		gwNN := types.NamespacedName{
+			Namespace: "infra",
+			Name:      "example-gateway",
+		}
+		settingOpts = append([]translatortest.SettingsOpts{func(s *apisettings.Settings) {
+			s.EnableExperimentalGatewayAPIFeatures = true
+			s.EnableAuthMetadata = true
+			s.RouteTableMode = mode
+		}}, settingOpts...)
+
+		// The golden output includes the route table.
+		translatortest.TestTranslation(t, ctx, inputFiles, filepath.Join(dir, "testutils/outputs/route-table", outputFile), gwNN, settingOpts...)
+	}
+	// Routes with a route weight are evaluated before routes with a lower weight.
+	weighted := func(s *apisettings.Settings) {
+		s.WeightedRoutePrecedence = true
+	}
+
+	t.Run("Annotated mode records the annotated route and its delegatees", func(t *testing.T) {
+		test(t, apisettings.RouteTableAnnotated, "route-table/annotated.yaml", "annotated.yaml")
+	})
+
+	t.Run("All mode records every route", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "route-table/annotated.yaml", "all.yaml")
+	})
+
+	t.Run("Child matches that do not match the parent are not recorded", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "delegation/discard_invalid_child_matches.yaml", "discard_invalid_child_matches.yaml")
+	})
+
+	t.Run("Multi-level delegation with multiple parents", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "delegation/multi_level_multiple_parents.yaml", "multi_level_multiple_parents.yaml")
+	})
+
+	t.Run("Deep-merged policies list every contributor", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "delegation/policy_deep_merge.yaml", "policy_deep_merge.yaml")
+	})
+
+	t.Run("Shallow-merged policies list the policy that supplied each field", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "delegation/traffic_policy_filter_override_merge.yaml", "traffic_policy_filter_override_merge.yaml")
+	})
+
+	t.Run("URL rewrite on a child that inherits the parent matcher", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "delegation/url_rewrite_inherit_parent_matcher.yaml", "url_rewrite_inherit_parent_matcher.yaml")
+	})
+
+	t.Run("Delegating rules with no resolved child are not recorded", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "delegation/unresolved_ref.yaml", "unresolved_ref.yaml")
+	})
+
+	t.Run("Identical match on an older route shadows the newer route", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "route-table/shadowed_identical_match.yaml", "shadowed_identical_match.yaml")
+	})
+
+	t.Run("Prefix that is evaluated first shadows the paths under it", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "route-table/shadowed_prefix_covers_exact.yaml", "shadowed_prefix_covers_exact.yaml", weighted)
+	})
+
+	t.Run("Match with no method that is evaluated first shadows a match with a method", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "route-table/shadowed_method_after_no_method.yaml", "shadowed_method_after_no_method.yaml", weighted)
+	})
+
+	t.Run("Matches that use a regular expression are not marked as shadowed", func(t *testing.T) {
+		test(t, apisettings.RouteTableAll, "route-table/shadowed_regex_not_marked.yaml", "shadowed_regex_not_marked.yaml")
+	})
+
+	t.Run("Annotated mode marks a match shadowed by a route that is not recorded", func(t *testing.T) {
+		test(t, apisettings.RouteTableAnnotated, "route-table/shadowed_by_unannotated.yaml", "shadowed_by_unannotated.yaml")
+	})
 }
 
 func TestRouteDelegation(t *testing.T) {
