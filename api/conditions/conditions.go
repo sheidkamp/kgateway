@@ -25,8 +25,9 @@ const (
 	KgatewayReasonSessionPersistenceOverridden = "SessionPersistenceOverridden"
 
 	// This condition on a Gateway reports whether its proxy uses a bootstrap with the
-	// bootstrap overlay applied. It is set only when the GatewayParameters of the
-	// Gateway or its GatewayClass have a bootstrap overlay.
+	// bootstrap settings from its GatewayParameters applied. It is set only when the
+	// GatewayParameters of the Gateway or its GatewayClass set envoyContainer.bootstrap
+	// fields or stats.matcher patterns that change the bootstrap.
 	KgatewayConditionBootstrapApplied = "kgateway.dev/BootstrapApplied"
 
 	// This reason is used with "kgateway.dev/BootstrapApplied" when the condition

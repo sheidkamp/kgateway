@@ -8,7 +8,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
-	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/shared"
+	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/utils"
 	"github.com/kgateway-dev/kgateway/v2/pkg/pluginsdk/ir"
 )
 
@@ -109,7 +109,7 @@ func constructCSRF(spec kgateway.TrafficPolicySpec, out *trafficPolicySpecIr) {
 	if len(spec.Csrf.AdditionalOrigins) > 0 {
 		csrfPolicy.AdditionalOrigins = make([]*envoy_matcher_v3.StringMatcher, len(spec.Csrf.AdditionalOrigins))
 		for i, origin := range spec.Csrf.AdditionalOrigins {
-			envoyStringMatcher := toEnvoyStringMatcher(origin)
+			envoyStringMatcher := utils.ToEnvoyStringMatcher(origin)
 			if envoyStringMatcher != nil {
 				csrfPolicy.GetAdditionalOrigins()[i] = envoyStringMatcher
 			}
@@ -119,41 +119,4 @@ func constructCSRF(spec kgateway.TrafficPolicySpec, out *trafficPolicySpecIr) {
 	out.csrf = &csrfIR{
 		policy: csrfPolicy,
 	}
-}
-
-func toEnvoyStringMatcher(origin shared.StringMatcher) *envoy_matcher_v3.StringMatcher {
-	matcher := &envoy_matcher_v3.StringMatcher{}
-	if origin.IgnoreCase != nil {
-		matcher.IgnoreCase = *origin.IgnoreCase
-	}
-
-	switch {
-	case origin.Exact != nil:
-		matcher.MatchPattern = &envoy_matcher_v3.StringMatcher_Exact{
-			Exact: *origin.Exact,
-		}
-	case origin.Prefix != nil:
-		matcher.MatchPattern = &envoy_matcher_v3.StringMatcher_Prefix{
-			Prefix: *origin.Prefix,
-		}
-	case origin.Suffix != nil:
-		matcher.MatchPattern = &envoy_matcher_v3.StringMatcher_Suffix{
-			Suffix: *origin.Suffix,
-		}
-	case origin.Contains != nil:
-		matcher.MatchPattern = &envoy_matcher_v3.StringMatcher_Contains{
-			Contains: *origin.Contains,
-		}
-	case origin.SafeRegex != nil:
-		matcher.MatchPattern = &envoy_matcher_v3.StringMatcher_SafeRegex{
-			SafeRegex: &envoy_matcher_v3.RegexMatcher{
-				Regex: *origin.SafeRegex,
-			},
-		}
-	default:
-		// Shouldn't happen because we validate that one and only one matching type is set
-		return nil
-	}
-
-	return matcher
 }

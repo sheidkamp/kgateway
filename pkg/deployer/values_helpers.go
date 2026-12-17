@@ -10,11 +10,9 @@ import (
 
 	istioslices "istio.io/istio/pkg/slices"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/ptr"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
-	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/shared"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/translator/listener"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/validate"
 	"github.com/kgateway-dev/kgateway/v2/pkg/pluginsdk/ir"
@@ -318,39 +316,12 @@ func GetStatsValues(statsConfig *kgateway.StatsConfig) *HelmStatsConfig {
 	if statsConfig == nil {
 		return nil
 	}
-	vals := &HelmStatsConfig{
+	return &HelmStatsConfig{
 		Enabled:            statsConfig.GetEnabled(),
 		RoutePrefixRewrite: statsConfig.GetRoutePrefixRewrite(),
 		EnableStatsRoute:   statsConfig.GetEnableStatsRoute(),
 		StatsPrefixRewrite: statsConfig.GetStatsRoutePrefixRewrite(),
 	}
-
-	if m := statsConfig.GetMatcher(); m != nil {
-		hm := &HelmStatsMatcher{}
-		if incl := m.GetInclusionList(); len(incl) > 0 {
-			hm.InclusionList = toHelmStringMatcher(incl)
-		} else if excl := m.GetExclusionList(); len(excl) > 0 {
-			hm.ExclusionList = toHelmStringMatcher(excl)
-		}
-		vals.Matcher = hm
-	}
-
-	return vals
-}
-
-func toHelmStringMatcher(l []shared.StringMatcher) []HelmStringMatcher {
-	out := make([]HelmStringMatcher, 0, len(l))
-	for _, sm := range l {
-		out = append(out, HelmStringMatcher{
-			Exact:      sm.Exact,
-			Prefix:     sm.Prefix,
-			Suffix:     sm.Suffix,
-			Contains:   sm.Contains,
-			SafeRegex:  sm.SafeRegex,
-			IgnoreCase: sm.IgnoreCase,
-		})
-	}
-	return out
 }
 
 // ApplyKubernetesProxyConfigValues maps every field of a KubernetesProxyConfig onto the
@@ -404,7 +375,6 @@ func ApplyKubernetesProxyConfigValues(gateway *HelmGateway, cfg *kgateway.Kubern
 	gateway.PriorityClassName = podConfig.GetPriorityClassName()
 
 	gateway.DataPlaneType = DataPlaneEnvoy
-	gateway.LogFormat = envoyContainerConfig.GetBootstrap().GetLogFormat()
 	gateway.LogLevel = envoyContainerConfig.GetBootstrap().GetLogLevel()
 	compLogLevels := envoyContainerConfig.GetBootstrap().GetComponentLogLevels()
 	compLogLevelStr, err := ComponentLogLevelsToString(compLogLevels)
@@ -412,21 +382,6 @@ func ApplyKubernetesProxyConfigValues(gateway *HelmGateway, cfg *kgateway.Kubern
 		return err
 	}
 	gateway.ComponentLogLevel = &compLogLevelStr
-
-	// Extract DNS resolver configuration
-	dnsResolverConfig := envoyContainerConfig.GetBootstrap().GetDnsResolver()
-	if dnsResolverConfig != nil {
-		var udpMaxQueries *int32
-		if maybeMaxQ := ptr.Deref(dnsResolverConfig.GetUdpMaxQueries(), 0); maybeMaxQ > 0 {
-			udpMaxQueries = &maybeMaxQ
-		}
-		gateway.DnsResolver = &HelmDnsResolver{
-			UdpMaxQueries: udpMaxQueries,
-		}
-	}
-
-	gateway.EnableReadinessProbeProxyProtocol = envoyContainerConfig.GetBootstrap().GetEnableReadinessProbeProxyProtocol()
-	gateway.MaxDownstreamConnections = envoyContainerConfig.GetBootstrap().GetMaxDownstreamConnections()
 
 	gateway.Resources = envoyContainerConfig.GetResources()
 	gateway.SecurityContext = envoyContainerConfig.GetSecurityContext()

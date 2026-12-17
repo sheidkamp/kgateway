@@ -31,16 +31,6 @@ data:
       "generic_secret": {"secret":{"filename":"/var/run/secrets/tokens/xds-token"}}
     }]}
   envoy.yaml: |
-    {{- with $gateway.logFormat }}
-    application_log_config:
-      log_format:
-        {{- if hasKey . "json" }}
-        json_format:
-          {{- .json | toYaml | nindent 10 }}
-        {{- else if hasKey . "text" }}
-        text_format: {{ .text | quote }}
-        {{- end }}
-    {{- end }}
     admin:
       address:
         socket_address: { address: 127.0.0.1, port_value: 19000 }
@@ -48,66 +38,18 @@ data:
       layers:
       - name: admin_layer
         admin_layer: {}
-    {{- with $gateway.maxDownstreamConnections }}
-    overload_manager:
-      resource_monitors:
-        - name: envoy.resource_monitors.global_downstream_max_connections
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
-            max_active_downstream_connections: {{ int64 . }}
-    {{- end }}
     node:
       cluster: {{ $localClusterName | quote }}
       metadata:
         role: kgateway-kube-gateway-api~{{ $gateway.gatewayNamespace }}~{{ $gateway.gatewayName | default (include "kgateway.gateway.fullname" .) }}
     cluster_manager:
       local_cluster_name: {{ $localClusterName | quote }}
-    {{- if $statsConfig.matcher }}
-    {{- $inclusionList := (default (list) $statsConfig.matcher.inclusionList ) -}}
-    {{- $exclusionList := (default (list) $statsConfig.matcher.exclusionList ) -}}
-    {{- $statsMatcherLists := concat $inclusionList $exclusionList -}}
-    {{- if $statsMatcherLists }}
-    stats_config:
-      stats_matcher:
-        {{- if $inclusionList }}
-        inclusion_list:
-        {{- else }}
-        exclusion_list:
-        {{- end }}
-          patterns:
-          {{- /* as only one of the lists is not empty, so concat them to save on a helm template block */ -}}
-          {{- range $statsMatcherLists }}
-              {{- if .exact }}
-            - exact: {{ .exact | quote }}
-              {{- else if .prefix }}
-            - prefix: {{ .prefix | quote }}
-              {{- else if .contains }}
-            - contains: {{ .contains | quote }}
-              {{- else if .suffix }}
-            - suffix: {{ .suffix | quote }}
-              {{- else if .safeRegex }}
-            - safe_regex:
-                regex: {{ .safeRegex | quote }}
-              {{- end }}
-              {{- if .ignoreCase }}
-              ignore_case: {{ .ignoreCase }}
-              {{- end }}
-          {{- end -}}
-    {{- end -}}
-    {{ end }}
     static_resources:
       listeners:
       - name: readiness_listener
         address:
           socket_address:
             {{- include "kgateway.gateway.wildcardSocketAddress" (dict "bindIpv6" $gateway.bindIpv6 "port" 8082) | nindent 12 }}
-{{- if $gateway.enableReadinessProbeProxyProtocol }}
-        listener_filters:
-          - name: envoy.filters.listener.proxy_protocol
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol
-              allow_requests_without_proxy_protocol: true
-{{- end }}{{/*if $gateway.enableReadinessProbeProxyProtocol*/}}
         filter_chains:
           - filters:
             - name: envoy.filters.network.http_connection_manager
@@ -302,16 +244,12 @@ data:
                         address: 127.0.0.1
                         port_value: 8234
         {{- end }}{{/* if $gateway.istio.enabled */}}
-    {{- $dnsResolver := $gateway.dnsResolver }}
-    {{- if $dnsResolver }}
+    {{- /* The controller replaces this resolver when a GatewayParameters sets bootstrap.dnsResolver.udpMaxQueries. */}}
     typed_dns_resolver_config:
       name: envoy.network.dns_resolver.cares
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.network.dns_resolver.cares.v3.CaresDnsResolverConfig
-      {{- if $dnsResolver.udpMaxQueries }}
-        udp_max_queries: {{ $dnsResolver.udpMaxQueries }}
-      {{- end }}
-    {{- end }}
+        udp_max_queries: 100
     dynamic_resources:
       ads_config:
         transport_api_version: V3

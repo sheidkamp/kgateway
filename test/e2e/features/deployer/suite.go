@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	"github.com/kgateway-dev/kgateway/v2/api/conditions"
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
 	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/shared"
 	"github.com/kgateway-dev/kgateway/v2/pkg/kgateway/wellknown"
@@ -688,9 +689,12 @@ func xdsClusterAssertion(t *testing.T, testInstallation *e2e.TestInstallation) f
 // EnableReadinessProbeProxyProtocol on the GatewayParameters bootstrap config
 // wires the PROXY protocol listener filter onto the static readiness listener,
 // and that Envoy still starts (the gateway pod becomes ready via kubelet HTTP
-// probe, which does not prepend a PROXY header).
+// probe, which does not prepend a PROXY header). kgateway validates the field
+// with Envoy and reports it as applied.
 func (s *testingSuite) TestReadinessProbeProxyProtocol() {
 	s.TestInstallation.AssertionsT(s.T()).EventuallyReadyReplicas(s.Ctx, proxyObjectMeta, gomega.Equal(1))
+	s.TestInstallation.AssertionsT(s.T()).EventuallyGatewayCondition(s.Ctx, proxyObjectMeta.Name, proxyObjectMeta.Namespace,
+		conditions.KgatewayConditionBootstrapApplied, metav1.ConditionTrue)
 
 	s.TestInstallation.AssertionsT(s.T()).AssertEnvoyAdminApi(
 		s.Ctx,

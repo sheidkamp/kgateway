@@ -5,6 +5,13 @@ A `GatewayParameters` can contain a partial Envoy bootstrap in
 bootstrap the Helm chart generates, validates the result with Envoy, and rolls it out
 to the Gateway's proxy. xDS translation then validates against the new bootstrap.
 
+A few other `GatewayParameters` fields, such as `bootstrap.logFormat`, also change the
+bootstrap. The controller builds each of these *curated fields* as a partial bootstrap
+and merges it before the overlay, so they take the same path (see
+[Curated fields](#curated-fields)). In this guide, "a Gateway with an overlay" also
+means a Gateway whose `GatewayParameters` set a curated field, unless the text says
+otherwise.
+
 This guide follows the bootstrap through the code: from the `GatewayParameters` field
 to a running Envoy, then back from the cluster into translation. The design,
 [EP-13666](../../design/13666-envoy-bootstrap-config.md), explains why the feature
@@ -27,12 +34,12 @@ cluster:
 
 ```mermaid
 flowchart TB
-    GWP["GatewayParameters<br/>spec.kube.envoyContainer.bootstrap.overlay"]
+    GWP["GatewayParameters<br/>spec.kube.envoyContainer.bootstrap.overlay<br/>and curated fields"]
 
     subgraph DEPLOY["Deploy loop: Gateway reconciler (leader)"]
         direction TB
         R1["Helm render<br/>ConfigMap envoy.yaml, Deployment, Service"]
-        R2["ApplyBootstrapOverlays<br/>merge, guardrails, envoy --mode validate,<br/>checksum"]
+        R2["ApplyBootstrapOverlays<br/>curated fields, merge, guardrails,<br/>envoy --mode validate, checksum"]
         R3["object overlays, or the<br/>override's post-processor"]
         R4["writeBootstrapRevisions<br/>mount check, envoy-SUM.yaml, INPUT_CONF,<br/>xds_validation.json, pod annotation,<br/>keep revisions still in use"]
         R5["ReserveServicePorts"]
@@ -103,7 +110,7 @@ Every place a copy of the bootstrap, or a summary of it, is stored:
 |---|---|---|---|---|
 | 1 | `GatewayParameters.spec.kube.envoyContainer.bootstrap.overlay.value` | The user's partial `Bootstrap` as proto JSON; the API server checks only that it is a non-empty object | the user | `resolvedKgatewayParameters.bootstrapOverlays` |
 | 2 | Rendered `ConfigMap` key `envoy.yaml` (in memory) | Helm's generated bootstrap | [`configmap.yaml`](../../pkg/kgateway/helm/envoy/templates/configmap.yaml) | `ApplyBootstrapOverlays`, as the merge base |
-| 3 | `ConfigMap` key `envoy.yaml` (in the cluster) | The current bootstrap: merged when there is an overlay, otherwise generated. Kept for people and tools; pods read #4 | `ApplyBootstrapOverlays` overwrites it | envoyinit only when `INPUT_CONF` is unset |
+| 3 | `ConfigMap` key `envoy.yaml` (in the cluster) | The current bootstrap: merged when there is an overlay or a curated field, otherwise generated. Kept for people and tools; pods read #4 | `ApplyBootstrapOverlays` overwrites it | envoyinit only when `INPUT_CONF` is unset |
 | 4 | `ConfigMap` key `envoy-<sha256>.yaml` | One key per bootstrap that a pod, or a ReplicaSet with replicas, still uses. When there is room, also the live `ConfigMap`'s current revision (the key whose content matches its `envoy.yaml`) | `writeBootstrapRevisions` | envoyinit, through `INPUT_CONF` |
 | 5 | `ConfigMap` key `xds_validation.json` | `bootstrapoverlay.ValidationInputs` of the current bootstrap: the validation runtime (static runtime layers) and the ports it listens on. Only for a Gateway with an overlay | `WriteBootstrapRevision` | KRT `GatewayValidation` |
 | 6 | Pod-template annotation `kgateway.dev/checksum-config` | SHA-256 of the pod's bootstrap; names its revision key | Helm; `ApplyBootstrapOverlays` and `WriteBootstrapRevision` set it for a Gateway with an overlay; `WriteGeneratedBootstrapRevision` sets it for a Gateway without one. A user's pod annotation with this name is replaced. | Deployment rollout, KRT `GatewayRunningBootstraps`, `bootstrapRevisions` (ReplicaSets) |
@@ -131,7 +138,7 @@ checksum changes when the bootstrap does.
 
 | File | What it defines |
 |---|---|
-| [`gateway_parameters_types.go`](../../api/v1alpha1/kgateway/gateway_parameters_types.go) | `EnvoyBootstrap.Overlay`; `BootstrapOverlay`, with fields `MergeStrategy` and `Value`; and the `BootstrapMergeStrategy` enum, whose only value is `StructuredMerge`. `Value` is an `apiextensionsv1.JSON` that preserves unknown fields. The doc comments on these fields become the CRD's field descriptions, so they are the documentation users read. |
+| [`gateway_parameters_types.go`](../../api/v1alpha1/kgateway/gateway_parameters_types.go) | `EnvoyBootstrap.Overlay`; `BootstrapOverlay`, with fields `MergeStrategy` and `Value`; and the `BootstrapMergeStrategy` enum, whose only value is `StructuredMerge`. `Value` is an `apiextensionsv1.JSON` that preserves unknown fields. The doc comments on these fields become the CRD's field descriptions, so they are the documentation users read. The doc comment of each curated field says that kgateway validates it with Envoy. |
 | [`conditions.go`](../../api/conditions/conditions.go) | The `kgateway.dev/BootstrapApplied` condition and its reasons. |
 | [`doc.go`](../../api/v1alpha1/kgateway/doc.go) | `+kubebuilder:rbac` markers to watch `replicasets` and write `events.k8s.io` events, generated into the chart's `role.yaml`. |
 | [`helm_values_generator.go`](../../pkg/deployer/helm_values_generator.go) | The optional `ReportingObjectPostProcessor` interface and `PostProcessReport{Conditions, OwnedConditionTypes, Events}`, the way the deployer hands status back to the reconciler. |
@@ -162,8 +169,9 @@ sequenceDiagram
     Dep->>Dep: Helm render: ConfigMap (envoy.yaml), Deployment, Service, ...
     Dep->>GP: PostProcessObjectsWithReport(gw, rendered)
     GP->>GP: bootstrapOverlays: GatewayClass GWP, then Gateway GWP,<br/>then BootstrapOverlayProvider.BootstrapOverlays if the override has one
-    GP->>BP: ApplyBootstrapOverlays(rendered, overlays, cfg)
-    BP->>BP: ParseBootstrap(envoy.yaml), Apply(base, overlays)
+    GP->>GP: curatedFieldsFor: the curated fields the GWPs set,<br/>or BootstrapOverlayProvider.CuratedParameters
+    GP->>BP: ApplyBootstrapOverlays(rendered, overlays, curated, cfg)
+    BP->>BP: ParseBootstrap(envoy.yaml), ApplyCurated(base, curated),<br/>Apply(result, overlays)
     BP->>BP: ValidationRuntime, 64 KiB check
     BP->>Val: ValidateBootstrap(merged)
     Val-->>BP: ok, ErrInvalidBootstrap, unavailable, or transient
@@ -208,12 +216,15 @@ Entry points:
 2. **Let an override choose.** If the `HelmValuesGenerator` override implements
    `BootstrapOverlayProvider`, its `BootstrapOverlays` receives those overlays and
    returns the final list (see [Override `HelmValuesGenerator`](#override-helmvaluesgenerator)).
-3. **Merge** with `ApplyBootstrapOverlays`, before the object overlays, so a
-   `deploymentOverlay` can still change any object. With no bootstrap overlays this step is
-   skipped and `ForgetBootstrapOverlayMetrics` clears the Gateway's metric series.
-4. **Post-process the objects:** the `GatewayParameters` object overlays, or the
+3. **Collect the curated fields** with `curatedFieldsFor` (see
+   [Curated fields](#curated-fields)).
+4. **Merge** with `ApplyBootstrapOverlays`, before the object overlays, so a
+   `deploymentOverlay` can still change any object. With no bootstrap overlays and no
+   curated fields this step is skipped and `ForgetBootstrapOverlayMetrics` clears the
+   Gateway's metric series.
+5. **Post-process the objects:** the `GatewayParameters` object overlays, or the
    override's `PostProcessObjects`.
-5. **Write the revision** with `writeBootstrapRevisions`. This runs for every
+6. **Write the revision** with `writeBootstrapRevisions`. This runs for every
    Gateway whose rendered objects include the generated `ConfigMap`, after the
    object overlays, so the mount check (`BootstrapMountProblem`) sees the final
    volumes and env. The check reports a problem when:
@@ -225,20 +236,20 @@ Entry points:
 
    The controller has not yet set `INPUT_CONF` on the rendered `Deployment`, so any
    `INPUT_CONF` the check finds was set by the user.
-6. **Reserve Service ports** with `ReserveServicePorts`. This runs after the object
+7. **Reserve Service ports** with `ReserveServicePorts`. This runs after the object
    overlays, so a `serviceOverlay` cannot add a reserved port back, and only for a
    Gateway that has an overlay and whose proxy mounts the generated `ConfigMap`.
-7. **Build the report:** `bootstrapAppliedCondition` and
-   `bootstrapOverlayEvents`. For a Gateway without an overlay, the report only lists
-   the condition type in `OwnedConditionTypes`, so the status writer removes the
-   condition.
+8. **Build the report:** `bootstrapAppliedCondition` and
+   `bootstrapOverlayEvents`. For a Gateway with no overlay and no curated field, the
+   report only lists the condition type in `OwnedConditionTypes`, so the status writer
+   removes the condition.
 
 An override that implements `ObjectPostProcessor` but not `BootstrapOverlayProvider`
 takes a shorter path: its `PostProcessObjects`, then `writeBootstrapRevisions`, and a
-report that only owns the condition type (see
+report that only owns the condition type. It gets no curated fields (see
 [Override `HelmValuesGenerator`](#override-helmvaluesgenerator)).
 
-When the merge fails, the deployer still runs step 4 on the objects rendered without
+When the merge fails, the deployer still runs step 5 on the objects rendered without
 the bootstrap overlay. That tells it:
 
 - which proxy image the failure holds back (`withRenderedProxy`);
@@ -258,7 +269,8 @@ order:
 | Step | Code | Failure | Managed paths known |
 |---|---|---|---|
 | Find and parse the generated bootstrap | `findBootstrapConfigMap`, `bootstrapoverlay.ParseBootstrap` | controller defect | no |
-| Merge | `bootstrapoverlay.Apply(base, overlays)` (see [Merge engine](#merge-engine-pkgkgatewaybootstrapoverlay)) | invalid overlay (`*InvalidOverlayError`); any other error is a controller defect | no |
+| Merge the curated fields | `bootstrapoverlay.ApplyCurated(base, curated)` (see [Curated fields](#curated-fields)) | invalid value (`*InvalidCuratedFieldError`); any other error is a controller defect | no |
+| Merge the overlays | `bootstrapoverlay.Apply(base, overlays)`, where `base` now includes the curated fields (see [Merge engine](#merge-engine-pkgkgatewaybootstrapoverlay)) | invalid overlay (`*InvalidOverlayError`); any other error is a controller defect | no |
 | Encode the validation runtime | `ValidationRuntime`, `EncodeValidationRuntime` | invalid overlay when over 64 KiB, since it goes on a pod annotation | no |
 | Marshal it | `bootstrapoverlay.Marshal` | controller defect | no |
 | Validate the merged bootstrap with Envoy, unless this controller version already did | `cfg.alreadyValidated`, `cfg.Validator.ValidateBootstrap` (see [Validating with Envoy](#validating-the-merged-bootstrap-with-envoy-pkgvalidator)) | Envoy rejected it, or could not run; `Retry` is set only for a transient failure | yes |
@@ -289,6 +301,117 @@ validation inputs in private fields, so only `WriteBootstrapRevision` can write 
 and no code path can write a revision that was not validated. Its public fields feed the
 condition message (`ManagedPaths`, `RemovedServicePorts`),
 `ReserveServicePorts` (`BootstrapPorts`) and the revision writer (`ConfigMapName`).
+
+### Curated fields
+
+These `GatewayParameters` fields change the bootstrap. The controller builds each one
+as a partial `Bootstrap` proto. Helm does not render them.
+
+| Field, under `spec.kube` | Builder | What the partial sets |
+|---|---|---|
+| `envoyContainer.bootstrap.dnsResolver.udpMaxQueries` | `buildDnsResolver` | `typed_dns_resolver_config`: c-ares, with `udp_max_queries` when the value is above 0 |
+| `envoyContainer.bootstrap.maxDownstreamConnections` | `buildMaxDownstreamConnections` | The `envoy.resource_monitors.global_downstream_max_connections` resource monitor in `overload_manager` |
+| `envoyContainer.bootstrap.enableReadinessProbeProxyProtocol` | `buildReadinessProbeProxyProtocol` | A copy of the generated `readiness_listener`, with the PROXY protocol listener filter first. Static listeners merge by name and the new one replaces the old one whole, so the partial holds the whole listener |
+| `stats.matcher` | `buildStatsMatcher` | `stats_config.stats_matcher`: the inclusion list when it has patterns, otherwise the exclusion list |
+| `envoyContainer.bootstrap.logFormat` | `buildLogFormat` | `application_log_config.log_format`: `json_format` or `text_format` |
+
+The code is in three files:
+
+- [`bootstrap_curated_fields.go`](../../pkg/kgateway/deployer/bootstrap_curated_fields.go):
+  each field's `curatedField` and builder.
+- [`bootstrap_curated.go`](../../pkg/kgateway/deployer/bootstrap_curated.go):
+  `curatedFieldRegistry`, `curatedFields`, `CuratedParameters` and `bootstrapInputs`.
+- [`curated.go`](../../pkg/kgateway/bootstrapoverlay/curated.go): `ApplyCurated`.
+
+**When a field applies.** `curatedFields` calls each field's `isSet` on the `spec.kube`
+of each `GatewayParameters` that the GatewayClass and the Gateway reference. It does not
+call it on the merged configuration. A field applies when at least one of them sets
+it to a value that changes the bootstrap. It is then built from the merged configuration
+(`getGatewayParametersForGateway`: the defaults, then the GatewayClass's parameters,
+then the Gateway's), which is also what the Helm values come from.
+
+A value that adds nothing to the bootstrap does not make a field apply:
+
+- `enableReadinessProbeProxyProtocol` applies only when it is `true`.
+- `stats.matcher` applies only when one of its lists has patterns.
+- `dnsResolver` applies only when `udpMaxQueries` is set, so `dnsResolver: {}` keeps
+  the template's resolver.
+
+When one resource sets a field and a later one turns it off, the field still applies.
+For example, a GatewayClass's parameters set `enableReadinessProbeProxyProtocol: true`
+and the Gateway's set `false`. The merged value is `false`, so the builder returns nil
+and adds nothing, but the Gateway still goes through validation and gets the condition.
+
+The in-memory defaults never make a field apply. Every Gateway gets the defaults, so if
+they counted, every Gateway's bootstrap would be validated with Envoy and every Gateway
+would get the condition.
+
+**The Helm template.** `configmap.yaml` renders none of these fields, with one
+exception: it always renders the c-ares DNS resolver with `udp_max_queries: 100`. The
+`dnsResolver` partial replaces that resolver whole, because its `typed_config` is an
+`Any`. `ApplyKubernetesProxyConfigValues` passes none of these fields to Helm, so an
+override that calls it gets no Helm value for them either.
+
+**Merging.** `ApplyCurated` does the following:
+
+1. Calls each field's `Build` with the generated bootstrap. A nil result adds nothing.
+2. Builds every field before merging any, so the error lists every invalid field.
+3. Merges the partials in registry order onto a copy of the generated bootstrap with
+   `mergeOverlay`, so the [merge rules](#merge-rules) apply.
+
+Curated partials skip the checks in `Apply`: reserved names, the `user_` prefix and
+managed paths. `Apply` then merges the overlays, with the result as its base. So an
+overlay wins over a curated field. An overlay entry with the same name as a curated
+field's entry, such as the downstream connections resource monitor, is reported as a
+managed path.
+
+**Errors.** A builder wraps an error caused by the field's value with
+`bootstrapoverlay.InvalidValue`. `ApplyCurated` reports it as an
+`*InvalidCuratedFieldError` that names the field and the resource that sets it. When
+several resources set the field, the error names the one whose value is used. The
+errors for several invalid fields are joined with "; ", so the condition message stays
+on one line. Any other builder error is a controller defect, and the message says so.
+Invalid values, controller defects and values Envoy rejects all get reason
+`ValidationFailed`, as overlay failures do.
+
+Most invalid values are found by Envoy. The builders check only what they can name
+more precisely than Envoy's error:
+
+- `logFormat.json` must be a JSON object.
+- Each `stats.matcher` pattern must set a match type. The CRD already requires this, so
+  the check fails only for parameters that an override provides.
+
+**Messages.** `bootstrapInputs` chooses how the condition, events and logs name the
+inputs:
+
+- With only overlays, they name "the bootstrap overlay".
+- When any curated field is set, they name "the bootstrap settings in the Gateway's
+  parameters", without listing the fields. An error about one field names it.
+
+**Overrides.** An override `HelmValuesGenerator` gets curated fields only from
+`BootstrapOverlayProvider.CuratedParameters`. It returns a `CuratedParameters`:
+
+- `Sources`: the resources whose `isSet` is checked, GatewayClass first. Each has a
+  `bootstrapoverlay.Source` and a `KubernetesProxyConfig`. A source from another kind of
+  resource sets `Source.Kind`, so messages name that kind.
+- `Merged`: the configuration the fields are built from. An error names the last
+  source that sets a field, so `Merged` must take each curated field whole from that
+  source.
+
+An override without `BootstrapOverlayProvider` gets no curated fields.
+
+**Adding a curated field.**
+
+1. Add a `curatedField` with `path`, `isSet` and `build` to
+   `bootstrap_curated_fields.go`, and add it to `curatedFieldRegistry`. `isSet` returns
+   true only for a value that changes the bootstrap.
+2. Remove the field's block from `configmap.yaml`, and its Helm value from
+   `HelmGateway` and `ApplyKubernetesProxyConfigValues`.
+3. Add the validation note to the field's doc comment. If the field is outside
+   `envoyContainer.bootstrap` and `stats.matcher`, also add it to the
+   `KgatewayConditionBootstrapApplied` doc comment in `conditions.go`.
+4. Add tests to `bootstrap_curated_test.go`, and refresh the deployer goldens that set
+   the field.
 
 ### Revisions in the `ConfigMap`
 
@@ -380,7 +503,7 @@ spec:
 ```mermaid
 flowchart LR
     S{"mount problem?"} -->|yes| K["KeepBootstrapRevisions<br/>no new revision, INPUT_CONF not set,<br/>keep in-use revisions"]
-    S -->|no| P{"overlay?"}
+    S -->|no| P{"overlay or<br/>curated field?"}
     P -->|yes| W["WriteBootstrapRevision<br/>xds_validation.json + pod annotation,<br/>envoy-SUM.yaml, INPUT_CONF"]
     P -->|no| G["WriteGeneratedBootstrapRevision<br/>envoy-SUM.yaml from the bootstrap's SHA-256,<br/>INPUT_CONF, no validation inputs"]
     K --> C["writeBootstrapRevisions (bootstrap_overlays.go):<br/>copy each in-use revision the live ConfigMap holds,<br/>and the previous one if it fits,<br/>check total data <= 1 MiB"]
@@ -513,7 +636,7 @@ flowchart TB
     HB --> I
     I -->|yes| X3["return err: requeue with backoff"]
     I -->|no| X4["return nil: wait for a<br/>GatewayParameters, GatewayClass<br/>or controller change"]
-    C -->|no| J{"*BootstrapConfigMapTooLargeError?<br/>(Gateway without overlay)"}
+    C -->|no| J{"*BootstrapConfigMapTooLargeError?<br/>(Gateway without overlay<br/>or curated field)"}
     J -->|yes| K["remove BootstrapApplied,<br/>Warning event every time<br/>(+ ProxyImageHeldBack if the image differs),<br/>return nil"]
     J -->|no| L["existing path: Accepted=False<br/>InvalidParameters, remove<br/>BootstrapApplied, return err"]
 ```
@@ -534,6 +657,7 @@ The package uses no Kubernetes types; it works only on Envoy protos. Read it aft
 | [`merge.go`](../../pkg/kgateway/bootstrapoverlay/merge.go) | `mergeOverlay` and the list rules, and the rule for `Any`, `Duration`, `Timestamp` and wrapper values. |
 | [`managed.go`](../../pkg/kgateway/bootstrapoverlay/managed.go) | `managedPaths` and `checkNewStaticNames` (the `user_` prefix). |
 | [`validation.go`](../../pkg/kgateway/bootstrapoverlay/validation.go) | `ValidationRuntime` (static runtime layers only), its canonical encoding, `ValidationInputs`, and the key and annotation names. |
+| [`curated.go`](../../pkg/kgateway/bootstrapoverlay/curated.go) | `ApplyCurated`, `CuratedField` and `InvalidValue` (see [Curated fields](#curated-fields)). |
 
 ### `Apply`
 
@@ -859,23 +983,24 @@ overlays depends on the interfaces the override implements:
 
 | Override implements | Behavior |
 |---|---|
-| neither `ObjectPostProcessor` nor `BootstrapOverlayProvider` | kgateway's `GatewayParameters` bootstrap overlays and object overlays apply as usual |
-| `ObjectPostProcessor` only | The override's post-processor runs in place of both the bootstrap overlays and the object overlays, so no bootstrap overlay is applied and no condition is set. The Gateway still gets a bootstrap revision and `INPUT_CONF` when the proxy reads the generated `ConfigMap` |
-| `BootstrapOverlayProvider`, with or without `ObjectPostProcessor` | The override chooses the bootstrap overlays, and sets `Source.Kind` so messages name its own resource kind. kgateway merges, validates, writes the validation inputs, reserves Service ports and reports. kgateway's object overlays apply unless the override also implements `ObjectPostProcessor`, whose post-processor then replaces them and runs after the merge |
+| neither `ObjectPostProcessor` nor `BootstrapOverlayProvider` | kgateway's `GatewayParameters` bootstrap overlays and object overlays apply as usual. No curated fields are applied |
+| `ObjectPostProcessor` only | The override's post-processor runs in place of both the bootstrap overlays and the object overlays, so no bootstrap overlay or curated field is applied and no condition is set. The Gateway still gets a bootstrap revision and `INPUT_CONF` when the proxy reads the generated `ConfigMap` |
+| `BootstrapOverlayProvider`, with or without `ObjectPostProcessor` | The override chooses the bootstrap overlays and, with `CuratedParameters`, the parameters the curated fields are built from. It sets `Source.Kind` so messages name its own resource kind. kgateway merges, validates, writes the validation inputs, reserves Service ports and reports. kgateway's object overlays apply unless the override also implements `ObjectPostProcessor`, whose post-processor then replaces them and runs after the merge |
 
 ## Tests
 
 | Area | Tests |
 |---|---|
-| Merge engine | [`apply_test.go`](../../pkg/kgateway/bootstrapoverlay/apply_test.go), [`parse_test.go`](../../pkg/kgateway/bootstrapoverlay/parse_test.go), [`validation_test.go`](../../pkg/kgateway/bootstrapoverlay/validation_test.go) |
+| Merge engine | [`apply_test.go`](../../pkg/kgateway/bootstrapoverlay/apply_test.go), [`parse_test.go`](../../pkg/kgateway/bootstrapoverlay/parse_test.go), [`validation_test.go`](../../pkg/kgateway/bootstrapoverlay/validation_test.go), [`curated_test.go`](../../pkg/kgateway/bootstrapoverlay/curated_test.go) |
 | Deployer | [`bootstrap_overlays_test.go`](../../pkg/kgateway/deployer/bootstrap_overlays_test.go) (revisions, pruning, size limit, ports, mount check, condition, metric), [`bootstrap_parse_test.go`](../../pkg/kgateway/deployer/bootstrap_parse_test.go), and the deployer goldens in [`test/deployer/testdata`](../../test/deployer/testdata) |
+| Curated fields | [`bootstrap_curated_test.go`](../../pkg/kgateway/deployer/bootstrap_curated_test.go): the trigger, overrides, the wording, and each builder. Each `*MatchesTemplate` test compares a builder's output with what the Helm template rendered before the field moved, kept in [`testdata/curated`](../../pkg/kgateway/deployer/testdata/curated). `TestDnsResolverMatchesTemplate` compares it with the resolver the template renders now |
 | Reconciler | [`controller_test.go`](../../pkg/kgateway/controller/controller_test.go) |
 | Envoy validation | `pkg/validator` tests |
 | envoyinit | [`run_test.go`](../../pkg/envoyinit/run_test.go) (the wait for the `INPUT_CONF` file, the `SYSTEM_CA_CERT` secret) |
 | KRT | [`validation_bootstraps_test.go`](../../pkg/krtcollections/validation_bootstraps_test.go), [`uniqueclients_test.go`](../../pkg/krtcollections/uniqueclients_test.go), `TestHarnessGatewayValidationInputsEquals` in [`equality_harness_test.go`](../../pkg/pluginsdk/ir/equality_harness_test.go) |
 | Translator | [`gateway_validator_test.go`](../../pkg/kgateway/translator/irtranslator/gateway_validator_test.go) (real Envoy, with bootstraps that raise and lower the RE2 program-size limit), [`validate/gateway_test.go`](../../pkg/kgateway/validate/gateway_test.go), `TestBootstrapReservedPort*` in [`listener/validation_test.go`](../../pkg/kgateway/translator/listener/validation_test.go), goldens under `pkg/kgateway/translator/gateway/testutils/{inputs,outputs}/bootstrap-validation/` |
 | Publish gate | [`bootstrap_coverage_test.go`](../../pkg/kgateway/proxy_syncer/bootstrap_coverage_test.go) |
-| E2E | [`test/e2e/features/bootstrapoverlays`](../../test/e2e/features/bootstrapoverlays/suite.go): `TestOverlayApplied`, `TestManagedPathOverridden`, `TestFragmentFeatureFlag`, `TestStaticNamePrefix` |
+| E2E | [`test/e2e/features/bootstrapoverlays`](../../test/e2e/features/bootstrapoverlays/suite.go): `TestOverlayApplied`, `TestManagedPathOverridden`, `TestFragmentFeatureFlag`, `TestStaticNamePrefix`, `TestCuratedFieldRejected`; and `TestReadinessProbeProxyProtocol` in [`test/e2e/features/deployer`](../../test/e2e/features/deployer/suite.go) |
 
 ## Suggested reading order
 
@@ -886,16 +1011,19 @@ overlays depends on the interfaces the override implements:
    `pkg/kgateway/deployer/gateway_parameters.go`, then `ApplyBootstrapOverlays`,
    `writeBootstrapRevisions` and `WriteBootstrapRevision`, `ReserveServicePorts`,
    and `bootstrapAppliedCondition` in `bootstrap_overlays.go`.
-4. **Validator:** `pkg/validator/bootstrap.go`, `cache.go`, `factory.go`.
-5. **Reconciler:** `gw_controller.go`: the error branches in `Reconcile`,
+4. **Curated fields:** `curatedFieldsFor` in `gateway_parameters.go`,
+   `bootstrap_curated.go`, `bootstrapoverlay/curated.go`, then the builders in
+   `bootstrap_curated_fields.go`.
+5. **Validator:** `pkg/validator/bootstrap.go`, `cache.go`, `factory.go`.
+6. **Reconciler:** `gw_controller.go`: the error branches in `Reconcile`,
    `applyGatewayConditions`, and the watches in `NewGatewayReconciler`. Then
    `deployerConditions` in `pkg/reports/gateway_parameters.go`, where the status
    writer applies the conditions.
-6. **Pod side:** `pkg/envoyinit/run.go` (`waitForInputConfig`,
+7. **Pod side:** `pkg/envoyinit/run.go` (`waitForInputConfig`,
    `addSystemCASecret`) and `internal/envoyinit/pkg/locality`.
-7. **Feedback loop:** `krtcollections/validation_bootstraps.go`,
+8. **Feedback loop:** `krtcollections/validation_bootstraps.go`,
    `pluginsdk/ir/validation_bootstrap.go`, `NewGatewayIndex` in
    `krtcollections/policy.go`, `irtranslator/gateway_validator.go`,
    `validate/gateway.go`.
-8. **xDS delivery:** `krtcollections/pods.go` and `uniqueclients.go`, then
+9. **xDS delivery:** `krtcollections/pods.go` and `uniqueclients.go`, then
    `proxy_syncer/bootstrap_coverage.go`, `perclient.go` and `publish_gate.go`.

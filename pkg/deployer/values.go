@@ -70,7 +70,6 @@ type HelmGateway struct {
 	ComponentLogLevel *string `json:"componentLogLevel,omitempty"`
 
 	// envoy container values (mapped to the proxy container)
-	LogFormat         *kgateway.LogFormat          `json:"logFormat,omitempty"`
 	LogLevel          *string                      `json:"logLevel,omitempty"`
 	Image             *HelmImage                   `json:"image,omitempty"`
 	Resources         *corev1.ResourceRequirements `json:"resources,omitempty"`
@@ -78,11 +77,6 @@ type HelmGateway struct {
 	ExtraArgs         []string                     `json:"extraArgs,omitempty"`
 	Env               []corev1.EnvVar              `json:"env,omitempty"`
 	ExtraVolumeMounts []corev1.VolumeMount         `json:"extraVolumeMounts,omitempty"`
-
-	// envoy bootstrap values
-	DnsResolver                       *HelmDnsResolver `json:"dnsResolver,omitempty"`
-	EnableReadinessProbeProxyProtocol *bool            `json:"enableReadinessProbeProxyProtocol,omitempty"`
-	MaxDownstreamConnections          *int64           `json:"maxDownstreamConnections,omitempty"`
 
 	// BindIpv6 selects the bind family for the proxy's own listeners (readiness,
 	// stats). It tracks the ListenerBindIpv6 setting that drives the bind family
@@ -144,10 +138,6 @@ type HelmXdsTls struct {
 	CaCert  *string `json:"caCert,omitempty"`
 }
 
-type HelmDnsResolver struct {
-	UdpMaxQueries *int32 `json:"udpMaxQueries,omitempty"`
-}
-
 type HelmIstio struct {
 	Enabled *bool `json:"enabled,omitempty"`
 }
@@ -176,26 +166,8 @@ type HelmIstioContainer struct {
 }
 
 type HelmStatsConfig struct {
-	Enabled            *bool             `json:"enabled,omitempty"`
-	RoutePrefixRewrite *string           `json:"routePrefixRewrite,omitempty"`
-	EnableStatsRoute   *bool             `json:"enableStatsRoute,omitempty"`
-	StatsPrefixRewrite *string           `json:"statsPrefixRewrite,omitempty"`
-	Matcher            *HelmStatsMatcher `json:"matcher,omitempty"`
-}
-
-// HelmStatsMatcher represents mutually exclusive inclusion or exclusion lists for Envoy stats.
-type HelmStatsMatcher struct {
-	InclusionList []HelmStringMatcher `json:"inclusionList,omitempty"`
-	ExclusionList []HelmStringMatcher `json:"exclusionList,omitempty"`
-}
-
-// HelmStringMatcher mirrors a subset of Envoy's StringMatcher.
-// Only one of these fields should be set per matcher.
-type HelmStringMatcher struct {
-	Exact      *string `json:"exact,omitempty"`
-	Prefix     *string `json:"prefix,omitempty"`
-	Suffix     *string `json:"suffix,omitempty"`
-	Contains   *string `json:"contains,omitempty"`
-	SafeRegex  *string `json:"safeRegex,omitempty"`
-	IgnoreCase *bool   `json:"ignoreCase,omitempty"`
+	Enabled            *bool   `json:"enabled,omitempty"`
+	RoutePrefixRewrite *string `json:"routePrefixRewrite,omitempty"`
+	EnableStatsRoute   *bool   `json:"enableStatsRoute,omitempty"`
+	StatsPrefixRewrite *string `json:"statsPrefixRewrite,omitempty"`
 }
