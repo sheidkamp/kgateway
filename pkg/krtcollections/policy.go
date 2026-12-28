@@ -31,6 +31,7 @@ import (
 	sdk "github.com/kgateway-dev/kgateway/v2/pkg/pluginsdk"
 	"github.com/kgateway-dev/kgateway/v2/pkg/pluginsdk/ir"
 	"github.com/kgateway-dev/kgateway/v2/pkg/pluginsdk/krtutil"
+	"github.com/kgateway-dev/kgateway/v2/pkg/pluginsdk/statussync"
 	pluginsdk "github.com/kgateway-dev/kgateway/v2/pkg/pluginsdk/utils"
 	krtpkg "github.com/kgateway-dev/kgateway/v2/pkg/utils/krtutil"
 	"github.com/kgateway-dev/kgateway/v2/pkg/utils/kubeutils"
@@ -731,6 +732,7 @@ func GatewaysForEnvoyTransformationFunc(config *GatewayIndexConfig) func(kctx kr
 			gwIR.Listeners = append(gwIR.Listeners, ir.Listener{
 				Listener:         l,
 				Parent:           gw,
+				ParentGVK:        wellknown.GatewayGVK,
 				AttachedPolicies: ToAttachedPolicies(config.PolicyIndex.GetTargetingPolicies(kctx, gwIR.ObjectSource, string(l.Name), gw.GetLabels())),
 				PolicyAncestorRef: gwv1.ParentReference{
 					Group:     new(gwv1.Group(wellknown.GatewayGVK.Group)),
@@ -764,7 +766,7 @@ func GatewaysForEnvoyTransformationFunc(config *GatewayIndexConfig) func(kctx kr
 		for _, ls := range listenerSets {
 			// A copy, since Err is set per Gateway.
 			lsIR := *ls.ListenerSet
-			lsGVK := lsIR.Obj.GetObjectKind().GroupVersionKind()
+			lsGVK := lsIR.GVK()
 
 			// A denied ListenerSet is kept so its status can be set to rejected during validation.
 			if denial := attachment.Denial(kctx, lsIR.Namespace); denial != nil {
@@ -811,10 +813,9 @@ func envoyOwnsParent(kctx krt.HandlerContext, config *GatewayIndexConfig, ls *gw
 // listenerSetIR builds a ListenerSet's listeners with the policies attached to them. Whether the
 // parent Gateway admits the ListenerSet is left to the Gateway transformation, which sets Err.
 func listenerSetIR(kctx krt.HandlerContext, policyIndex *PolicyIndex, ls *gwv1.ListenerSet) *ir.ListenerSet {
-	if ls.GroupVersionKind().Empty() {
-		ls.SetGroupVersionKind(wellknown.ListenerSetGVK)
-	}
-	lsGVK := ls.GroupVersionKind()
+	// ls is the informer's object, shared with every other reader of the cache, so it is only
+	// read here. Its kind goes into the IR, which is where everything downstream reads it.
+	lsGVK := statussync.ObjectGVKOrDefault(ls, wellknown.ListenerSetGVK)
 
 	lsIR := &ir.ListenerSet{
 		ObjectSource: ir.ObjectSource{
@@ -823,6 +824,7 @@ func listenerSetIR(kctx krt.HandlerContext, policyIndex *PolicyIndex, ls *gwv1.L
 			Namespace: ls.Namespace,
 			Name:      ls.Name,
 		},
+		Version:   lsGVK.Version,
 		Obj:       ls,
 		Listeners: make([]ir.Listener, 0),
 	}
@@ -839,6 +841,7 @@ func listenerSetIR(kctx krt.HandlerContext, policyIndex *PolicyIndex, ls *gwv1.L
 		lsIR.Listeners = append(lsIR.Listeners, ir.Listener{
 			Listener:         utils.ToListener(l),
 			Parent:           ls,
+			ParentGVK:        lsGVK,
 			AttachedPolicies: ToAttachedPolicies(listenerPolicies),
 			PolicyAncestorRef: gwv1.ParentReference{
 				Group:     new(gwv1.Group(lsGVK.Group)),

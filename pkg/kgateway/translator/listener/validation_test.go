@@ -6,6 +6,7 @@ import (
 	istioprotocol "istio.io/istio/pkg/config/protocol"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	. "github.com/onsi/gomega"
@@ -29,19 +30,20 @@ func gwToIr(gw *gwv1.Gateway, allowedLS, deniedLS *gwv1.ListenerSet) *ir.Gateway
 	}
 	for _, l := range gw.Spec.Listeners {
 		out.Listeners = append(out.Listeners, ir.Listener{
-			Listener: l,
-			Parent:   gw,
+			Listener:  l,
+			Parent:    gw,
+			ParentGVK: wellknown.GatewayGVK,
 		})
 	}
 	if deniedLS != nil {
 		out.DeniedListenerSets = map[schema.GroupVersionKind]ir.ListenerSets{
-			wellknown.XListenerSetGVK: []ir.ListenerSet{lsToIR(deniedLS)},
+			wellknown.ListenerSetGVK: []ir.ListenerSet{lsToIR(deniedLS)},
 		}
 	}
 	if allowedLS != nil {
 		allowedIrLs := lsToIR(allowedLS)
 		out.AllowedListenerSets = map[schema.GroupVersionKind]ir.ListenerSets{
-			wellknown.XListenerSetGVK: []ir.ListenerSet{allowedIrLs},
+			wellknown.ListenerSetGVK: []ir.ListenerSet{allowedIrLs},
 		}
 		out.Listeners = append(out.Listeners, allowedIrLs.Listeners...)
 	}
@@ -49,10 +51,7 @@ func gwToIr(gw *gwv1.Gateway, allowedLS, deniedLS *gwv1.ListenerSet) *ir.Gateway
 }
 
 func lsToIR(ls *gwv1.ListenerSet) ir.ListenerSet {
-	if ls.GroupVersionKind().Empty() {
-		ls.SetGroupVersionKind(wellknown.ListenerSetGVK)
-	}
-	lsGVK := ls.GroupVersionKind()
+	lsGVK := wellknown.ListenerSetGVK
 	out := ir.ListenerSet{
 		ObjectSource: ir.ObjectSource{
 			Group:     lsGVK.Group,
@@ -60,16 +59,40 @@ func lsToIR(ls *gwv1.ListenerSet) ir.ListenerSet {
 			Namespace: ls.Namespace,
 			Name:      ls.Name,
 		},
+		Version:   lsGVK.Version,
 		Obj:       ls,
 		Listeners: make([]ir.Listener, 0, len(ls.Spec.Listeners)),
 	}
 	for _, l := range ls.Spec.Listeners {
 		out.Listeners = append(out.Listeners, ir.Listener{
-			Listener: utils.ToListener(l),
-			Parent:   ls,
+			Listener:  utils.ToListener(l),
+			Parent:    ls,
+			ParentGVK: lsGVK,
 		})
 	}
 	return out
+}
+
+// TestListenerNamesUseParentGVK checks that a listener is named after the kind in the IR, so a
+// Gateway and a ListenerSet with the same namespace, name and listener name stay apart even
+// though neither object carries TypeMeta.
+func TestListenerNamesUseParentGVK(t *testing.T) {
+	g := NewWithT(t)
+	meta := metav1.ObjectMeta{Name: "shared", Namespace: "default"}
+	ls := &gwv1.ListenerSet{ObjectMeta: meta}
+	names := map[schema.GroupVersionKind]string{}
+	for gvk, parent := range map[schema.GroupVersionKind]client.Object{
+		wellknown.GatewayGVK:      &gwv1.Gateway{ObjectMeta: meta},
+		wellknown.ListenerSetGVK:  ls,
+		wellknown.XListenerSetGVK: ls,
+	} {
+		names[gvk] = generateUniqueListenerName(ir.Listener{Listener: gwv1.Listener{Name: "http"}, Parent: parent, ParentGVK: gvk})
+	}
+	g.Expect(names).To(Equal(map[schema.GroupVersionKind]string{
+		wellknown.GatewayGVK:      "Gateway/default/shared.http",
+		wellknown.ListenerSetGVK:  "ListenerSet/default/shared.http",
+		wellknown.XListenerSetGVK: "XListenerSet/default/shared.http",
+	}))
 }
 
 func TestValidate(t *testing.T) {
@@ -100,9 +123,9 @@ func TestValidate(t *testing.T) {
 	}
 
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
-	actualConditions := report.ListenerSet(deniedListenerSet).GetConditions()
-	g.Expect(report.ListenerSet(deniedListenerSet).GetConditions()).To(Equal([]metav1.Condition{
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
+	actualConditions := report.ListenerSet(wellknown.ListenerSetGVK, deniedListenerSet).GetConditions()
+	g.Expect(report.ListenerSet(wellknown.ListenerSetGVK, deniedListenerSet).GetConditions()).To(Equal([]metav1.Condition{
 		{
 			Type:               string(gwv1.GatewayConditionAccepted),
 			Status:             metav1.ConditionFalse,
@@ -144,7 +167,7 @@ func TestSimpleGWNoHostname(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
 }
 
 // A Gateway listener on a port that the merged bootstrap listens on is rejected. A
@@ -282,7 +305,7 @@ func TestSimpleGWDuplicateNoHostname(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func TestSimpleListenerWithValidRouteKind(t *testing.T) {
@@ -307,7 +330,7 @@ func TestSimpleListenerWithValidRouteKind(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
 }
 
 func TestSimpleListenerWithInvalidRouteKind(t *testing.T) {
@@ -335,7 +358,7 @@ func TestSimpleListenerWithInvalidRouteKind(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
 }
 
 func TestHBONEProtocol(t *testing.T) {
@@ -438,7 +461,7 @@ func TestMultiListener(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
 }
 
 func TestMultiListenerExplicitRoutes(t *testing.T) {
@@ -476,7 +499,7 @@ func TestMultiListenerExplicitRoutes(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
 }
 
 func TestMultiListenerWithInavlidRoute(t *testing.T) {
@@ -512,7 +535,7 @@ func TestMultiListenerWithInavlidRoute(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedStatuses)
 }
 
 func TestProtocolConflict(t *testing.T) {
@@ -578,7 +601,7 @@ func TestProtocolConflict(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func TestProtocolConflictInvalidRoutes(t *testing.T) {
@@ -620,7 +643,7 @@ func TestProtocolConflictInvalidRoutes(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func TestActualProtocolConflictInvalidRoutes(t *testing.T) {
@@ -690,7 +713,7 @@ func TestActualProtocolConflictInvalidRoutes(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func TestHostnameConflict(t *testing.T) {
@@ -753,7 +776,7 @@ func TestHostnameConflict(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func TestHostnameConflictWithInvalidRoute(t *testing.T) {
@@ -795,7 +818,7 @@ func TestHostnameConflictWithInvalidRoute(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func TestActualHostnameConflictWithInvalidRoute(t *testing.T) {
@@ -865,7 +888,7 @@ func TestActualHostnameConflictWithInvalidRoute(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func TestHostnameConflictWithExtraGoodListener(t *testing.T) {
@@ -954,7 +977,7 @@ func TestHostnameConflictWithExtraGoodListener(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func TestValidTCPRouteListener(t *testing.T) {
@@ -1065,7 +1088,7 @@ func TestTCPProtocolConflict(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func TestTCPHostnameConflict(t *testing.T) {
@@ -1120,7 +1143,7 @@ func TestTCPHostnameConflict(t *testing.T) {
 		},
 	}
 	assertExpectedListenerStatuses(t, g, report.Gateway(gateway), gateway.Spec.Listeners, expectedGwStatuses)
-	assertExpectedListenerStatuses(t, g, report.ListenerSet(listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
+	assertExpectedListenerStatuses(t, g, report.ListenerSet(wellknown.ListenerSetGVK, listenerSet), utils.ToListenerSlice(listenerSet.Spec.Listeners), expectedLsStatuses)
 }
 
 func simpleGwTCPRoute() *gwv1.Gateway {
